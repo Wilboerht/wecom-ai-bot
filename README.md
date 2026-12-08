@@ -33,7 +33,8 @@ FastAPI 服务，承接企业微信客服（KF）消息，调用 DeepSeek 生成
 
 数据文件：
 
-- `kf_accounts.json`：客服账号、欢迎语、知识库、提示词、转接人、流程开关
+- `kf_accounts.json`：客服账号、欢迎语、知识库、提示词、转接人、流程开关；
+  支持 `_templates` 模板继承（账号用 `template` 引用，自身字段覆盖模板）
 - `prompts/`：品牌客服/护肤顾问提示词
 - `knowledge.txt` / `knowledge_skincare.txt`：知识库
 - `links.json`：短链 code → 长链接

@@ -878,7 +878,7 @@ def _handle_enter_session_event(open_kfid: str, event: dict) -> bool:
             store.kv_set(pending_key, json.dumps(event, ensure_ascii=False), 86400)
         except Exception:
             logger.exception("enter_session 事件缓存失败")
-        return bool(_do_send_kf(open_kfid, external_userid, PRIVACY_NOTICE_TEXT))
+        return _ensure_privacy_notice(open_kfid, external_userid)
     try:
         from .advisor_report import handle_enter_session
 

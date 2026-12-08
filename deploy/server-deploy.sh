@@ -24,6 +24,10 @@ if head -c 3 .env | od -An -tx1 | tr -d ' \n' | grep -qi '^efbbbf$'; then
   exit 1
 fi
 
+if ! grep -q '^PII_INTERNAL_API_KEY=..' .env; then
+  echo "警告: 未配置 PII_INTERNAL_API_KEY，/api/pii/* 将返回 401" >&2
+fi
+
 for f in kf_accounts.json knowledge.txt knowledge_skincare.txt links.json prompts/brand_cs.txt prompts/skincare_advisor.txt; do
   if [ ! -e "$f" ]; then
     echo "错误: 缺少部署文件 $APP_DIR/$f" >&2

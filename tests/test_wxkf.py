@@ -254,7 +254,7 @@ class TestSendMessage:
 
     def test_non_text_msgtype_rejected(self):
         """仅支持 text，其他 msgtype 直接断言失败"""
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             wxkf.send_message(CORPID, SECRET, "user1", "kf1", "image", "x")
 
 
