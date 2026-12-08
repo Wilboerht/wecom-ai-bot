@@ -16,6 +16,7 @@ import json
 import logging
 import queue
 import threading
+import time
 from typing import Callable
 
 from . import metrics
@@ -87,12 +88,14 @@ class ReliableQueue:
         if not r:
             return
         try:
-            pending = r.lrange(self._processing_key, 0, -1)
-            for payload in pending:
-                if r.lrem(self._processing_key, 1, payload):
-                    r.lpush(self._queue_key, payload)
-            if pending:
-                logger.warning("KF 队列恢复 %d 条未确认任务", len(pending))
+            moved = 0
+            while True:
+                payload = r.rpoplpush(self._processing_key, self._queue_key)
+                if not payload:
+                    break
+                moved += 1
+            if moved:
+                logger.warning("KF 队列恢复 %d 条未确认任务", moved)
         except Exception as e:
             logger.error("KF 队列恢复失败: %s", type(e).__name__)
 
@@ -120,11 +123,17 @@ class ReliableQueue:
         if payload is None:
             return
         r = self._redis()
-        if r:
+        if not r:
+            return
+        for attempt in range(3):
             try:
                 r.lrem(self._processing_key, 1, payload)
+                return
             except Exception as e:
-                logger.error("KF 队列 ACK 失败: %s", type(e).__name__)
+                if attempt == 2:
+                    logger.error("KF 队列 ACK 失败: %s", type(e).__name__)
+                else:
+                    time.sleep(0.1)
 
     def _run(self) -> None:
         while not self._stop.is_set():

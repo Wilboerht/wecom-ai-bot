@@ -10,6 +10,7 @@ import logging
 import secrets
 import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -196,6 +197,71 @@ def flush_outbox(limit: int = 50) -> int:
     return sent
 
 
+def _outbox_items() -> tuple[list[str], bool]:
+    redis = store._get_redis()
+    if redis:
+        try:
+            return list(redis.lrange(_OUTBOX_KEY, 0, -1)), True
+        except Exception as exc:
+            raise RuntimeError("redis_unavailable") from exc
+    if getattr(store, "_redis_failed", False):
+        raise RuntimeError("redis_unavailable")
+    return list(_inmem_outbox), False
+
+
+def export_outbox_for_user(open_kfid: str, external_userid: str) -> list[dict[str, Any]]:
+    items, _ = _outbox_items()
+    result: list[dict[str, Any]] = []
+    for raw in items:
+        try:
+            item = json.loads(raw)
+            payload = item.get("payload")
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if (
+            payload.get("openKfid") == open_kfid
+            and payload.get("externalUserId") == external_userid
+        ):
+            result.append(item)
+    return result
+
+
+def purge_outbox_for_user(open_kfid: str, external_userid: str) -> int:
+    items, redis_backed = _outbox_items()
+    removed = 0
+    redis = None
+    if redis_backed:
+        redis = store._get_redis()
+        if not redis:
+            raise RuntimeError("redis_unavailable")
+    for raw in items:
+        try:
+            payload = json.loads(raw).get("payload")
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if (
+            payload.get("openKfid") != open_kfid
+            or payload.get("externalUserId") != external_userid
+        ):
+            continue
+        if redis:
+            try:
+                redis.lrem(_OUTBOX_KEY, 0, raw)
+            except Exception as exc:
+                raise RuntimeError("redis_unavailable") from exc
+        else:
+            try:
+                _inmem_outbox.remove(raw)
+            except ValueError:
+                pass
+        removed += 1
+    return removed
+
+
 def link_identity(open_kfid: str, external_userid: str, user_id: str) -> None:
     payload = {
         "openKfid": open_kfid,
@@ -213,6 +279,7 @@ def record_event(open_kfid: str, external_userid: str, action: str, version: str
         "externalUserId": external_userid,
         "action": action,
         "version": version,
+        "occurredAt": datetime.now(timezone.utc).isoformat(),
     }
     content_hash = get_legal_content_hash()
     if content_hash:

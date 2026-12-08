@@ -102,7 +102,8 @@ class TestFailureRelease:
         monkeypatch.setattr("src.core.chat", lambda messages: "这是AI回复")
         _patch_sync(monkeypatch, [_text_msg("m-fail-1", euid="u-fail")])
 
-        process_kf_messages("t1", KFID)  # 发送失败 → release
+        with pytest.raises(RuntimeError, match="kf_message_batch_failed"):
+            process_kf_messages("t1", KFID)  # 发送失败 → release，整批交给队列重试
         assert sent == []
 
         flag["fail"] = False
@@ -203,6 +204,47 @@ class TestPrivacyNotice:
         assert accepted == ["u-privacy"]
         assert core.PRIVACY_CONSENT_ACCEPTED_TEXT in sent
         store.kv_delete(f"welcome-sent:{KFID}:u-privacy")
+
+    def test_decline_and_withdraw_are_recorded(self, monkeypatch):
+        sent = []
+        declined = []
+        revoked = []
+        events = []
+        accepted_state = {"value": False}
+        monkeypatch.setattr(
+            "src.core._do_send_kf",
+            lambda kfid, euid, content, msgid="": sent.append(content) or True,
+        )
+        monkeypatch.setattr("src.wecom.wxkf.get_session_state", lambda *a, **k: 1)
+        monkeypatch.setattr(
+            "src.core.store.privacy_notice_accepted",
+            lambda k, u: accepted_state["value"],
+        )
+        monkeypatch.setattr(
+            "src.core.store.privacy_notice_decline",
+            lambda k, u: declined.append(u),
+        )
+        monkeypatch.setattr("src.core.store.privacy_notice_declined", lambda k, u: False)
+        monkeypatch.setattr(
+            "src.core.store.privacy_notice_revoke",
+            lambda k, u: revoked.append(u),
+        )
+        monkeypatch.setattr(
+            "src.kf_consent.record_event",
+            lambda k, u, action, version: events.append((u, action)),
+        )
+
+        _patch_sync(monkeypatch, [_text_msg("m-decline", content="不同意", euid="u-decline")])
+        process_kf_messages("t-decline", KFID)
+        assert declined == ["u-decline"]
+        assert events[-1] == ("u-decline", "REVOKED")
+        assert sent[-1] == core.PRIVACY_CONSENT_DECLINED_TEXT
+
+        accepted_state["value"] = True
+        _patch_sync(monkeypatch, [_text_msg("m-withdraw", content="撤回同意", euid="u-withdraw")])
+        process_kf_messages("t-withdraw", KFID)
+        assert revoked == ["u-withdraw"]
+        assert events[-1] == ("u-withdraw", "REVOKED")
 
     def test_welcome_not_resent_when_report_welcome_already_sent(self, monkeypatch):
         """已通过测肤报告收到个性化欢迎语（welcome-sent 标记存在）：不再发通用欢迎语，只发隐私声明"""

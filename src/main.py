@@ -258,6 +258,13 @@ def pii_export(
         return JSONResponse({"error": "export failed"}, status_code=500)
     # 审计日志：只记标识与动作，不记数据内容；euid 只记前 8 位
     logger.info("PII 导出: open_kfid=%s euid=%s", open_kfid, mask_id(external_userid))
+    try:
+        from .kf_consent import export_outbox_for_user
+
+        data["consent_outbox"] = export_outbox_for_user(open_kfid, external_userid)
+    except Exception as e:
+        logger.error("PII consent outbox export failed: open_kfid=%s err=%s", open_kfid, e)
+        return JSONResponse({"error": "export failed"}, status_code=503)
     return data
 
 
@@ -282,6 +289,15 @@ def pii_delete(
         return JSONResponse({"error": "delete failed"}, status_code=500)
     categories = [k.split(":")[0] for k in deleted]
     logger.info("PII ɾ��: open_kfid=%s euid=%s ɾ�����=%s", open_kfid, mask_id(external_userid), categories)
+    try:
+        from .kf_consent import purge_outbox_for_user
+
+        removed_outbox = purge_outbox_for_user(open_kfid, external_userid)
+        if removed_outbox:
+            deleted.append(f"consent-outbox:{removed_outbox}")
+    except Exception as e:
+        logger.error("PII consent outbox purge failed: open_kfid=%s err=%s", open_kfid, e)
+        return JSONResponse({"error": "delete failed"}, status_code=503)
     return {"deleted": deleted}
 
 
@@ -316,6 +332,15 @@ async def internal_pii_delete(request: Request):
         mask_id(external_userid),
         len(deleted),
     )
+    try:
+        from .kf_consent import purge_outbox_for_user
+
+        removed_outbox = purge_outbox_for_user(open_kfid, external_userid)
+        if removed_outbox:
+            deleted.append(f"consent-outbox:{removed_outbox}")
+    except Exception as e:
+        logger.error("PII consent outbox purge failed: open_kfid=%s err=%s", open_kfid, e)
+        return JSONResponse({"error": "delete failed"}, status_code=503)
     return {"deleted": deleted}
 
 

@@ -13,7 +13,8 @@ from .storage import FallbackStorage, MemoryStorage
 logger = logging.getLogger(__name__)
 
 _redis = None
-_redis_retry_at = 0.0  # Redis 故障后下次尝试重连的时间戳
+_redis_retry_at = 0.0  # Redis 故障后下次尝试重连的时间点
+_redis_failed = False
 REDIS_RETRY_INTERVAL = 60  # 故障后每 60 秒尝试重连一次
 
 
@@ -31,15 +32,16 @@ def _sanitize_redis_url(url: str) -> str:
 
 def _redis_down(e: Exception) -> None:
     """Redis 运行期故障：记 error 并降级内存模式，60 秒后自动重试"""
-    global _redis, _redis_retry_at
+    global _redis, _redis_retry_at, _redis_failed
     logger.error("Redis 操作失败，降级到内存模式: %s", e)
     _redis = False
+    _redis_failed = True
     _redis_retry_at = time.time() + REDIS_RETRY_INTERVAL
 
 
 def _get_redis():
     """获取 Redis 连接（懒加载 + 连接池）；故障降级内存模式并定时重连"""
-    global _redis, _redis_retry_at
+    global _redis, _redis_retry_at, _redis_failed
     if _redis:
         return _redis
     if _redis is False:
@@ -50,6 +52,7 @@ def _get_redis():
 
     url = getattr(config, "REDIS_URL", "") or ""
     if not url:
+        _redis_failed = False
         return None
 
     try:
@@ -57,11 +60,13 @@ def _get_redis():
         client = redis.Redis.from_url(url, socket_connect_timeout=3, socket_timeout=3, decode_responses=True)
         client.ping()
         _redis = client
+        _redis_failed = False
         logger.info("Redis 连接成功: %s", _sanitize_redis_url(url))
         return _redis
     except Exception as e:
         logger.warning("Redis 连接失败，使用内存模式: %s", e)
         _redis = False
+        _redis_failed = True
         _redis_retry_at = time.time() + REDIS_RETRY_INTERVAL
         return None
 
@@ -103,9 +108,24 @@ def msgid_claim(msgid: str) -> bool:
     return _storage.dedup.claim(msgid, MSGID_TTL)
 
 
+_released_msgids: set[str] = set()
+
+
 def msgid_release(msgid: str) -> None:
-    """回滚 msgid_claim（处理失败时调用，允许重试）"""
+    """回滚 msgid_claim，发送失败时调用，允许重试"""
     _storage.dedup.release(msgid)
+    if msgid:
+        _released_msgids.add(msgid)
+
+
+def clear_released_msgids() -> None:
+    _released_msgids.clear()
+
+
+def take_released_msgids() -> set[str]:
+    released = set(_released_msgids)
+    _released_msgids.clear()
+    return released
 
 
 def _cleanup_msgids():
@@ -352,18 +372,83 @@ def _legacy_privacy_key(open_kfid: str, external_userid: str) -> str:
     return f"{_PRIVACY_PREFIX}{open_kfid}:{external_userid}"
 
 
+_DECLINED_PREFIX = "privacy-declined:"
+_REVOKED_PREFIX = "privacy-revoked:"
+
+
+def _declined_key(open_kfid: str, external_userid: str) -> str:
+    return f"{_DECLINED_PREFIX}{open_kfid}:{external_userid}"
+
+
+def _revoked_key(open_kfid: str, external_userid: str) -> str:
+    return f"{_REVOKED_PREFIX}{open_kfid}:{external_userid}"
+
+
+def _privacy_keys_for_user(open_kfid: str, external_userid: str) -> list[str]:
+    keys = [_privacy_key(open_kfid, external_userid), _legacy_privacy_key(open_kfid, external_userid)]
+    suffix = f":{open_kfid}:{external_userid}"
+    r = _get_redis()
+    if r:
+        try:
+            keys.extend(str(key) for key in r.scan_iter(match=f"{_PRIVACY_PREFIX}*{suffix}", count=100))
+        except Exception as e:
+            _redis_down(e)
+            raise RuntimeError("redis_unavailable") from e
+    keys.extend(
+        key
+        for key in _inmem_privacy
+        if key.startswith(_PRIVACY_PREFIX) and key.endswith(suffix)
+    )
+    return list(dict.fromkeys(keys))
+
+
+def _delete_accept_keys(open_kfid: str, external_userid: str) -> None:
+    r = _get_redis()
+    if r:
+        try:
+            r.delete(
+                _privacy_key(open_kfid, external_userid),
+                _legacy_privacy_key(open_kfid, external_userid),
+            )
+        except Exception as e:
+            _redis_down(e)
+            raise RuntimeError("redis_unavailable") from e
+    _inmem_privacy.pop(_privacy_key(open_kfid, external_userid), None)
+    _inmem_privacy.pop(_legacy_privacy_key(open_kfid, external_userid), None)
+
+
 def privacy_notice_accepted(open_kfid: str, external_userid: str) -> bool:
-    """检查用户是否已确认隐私声明"""
+    """检查用户是否已确认隐私声明（撤回/拒绝优先）"""
     if not _get_redis():
         _warn_memory_mode()
+    if kv_get(_declined_key(open_kfid, external_userid)):
+        return False
+    if kv_get(_revoked_key(open_kfid, external_userid)):
+        return False
     return _storage.privacy.accepted(_privacy_key(open_kfid, external_userid))
 
 
 def privacy_notice_accept(open_kfid: str, external_userid: str) -> None:
-    """记录用户已确认隐私声明"""
+    """记录用户已确认隐私声明，并清除拒绝/撤回标记"""
     if not _get_redis():
         _warn_memory_mode()
+    kv_delete(_declined_key(open_kfid, external_userid))
+    kv_delete(_revoked_key(open_kfid, external_userid))
     _storage.privacy.accept(_privacy_key(open_kfid, external_userid), PRIVACY_TTL)
+
+
+def privacy_notice_declined(open_kfid: str, external_userid: str) -> bool:
+    return bool(kv_get(_declined_key(open_kfid, external_userid)))
+
+
+def privacy_notice_decline(open_kfid: str, external_userid: str) -> None:
+    _delete_accept_keys(open_kfid, external_userid)
+    kv_set(_declined_key(open_kfid, external_userid), "1", PRIVACY_TTL)
+
+
+def privacy_notice_revoke(open_kfid: str, external_userid: str) -> None:
+    _delete_accept_keys(open_kfid, external_userid)
+    kv_set(_revoked_key(open_kfid, external_userid), "1", PRIVACY_TTL)
 
 
 # ---- PII 导出/删除（个人信息保护法 查阅权/删除权） ----
@@ -392,6 +477,8 @@ def _user_kv_keys(open_kfid: str, external_userid: str) -> list[str]:
         f"kf:transferred:{open_kfid}:{external_userid}",
         f"welcome-sent:{open_kfid}:{external_userid}",
         f"kf-user:{open_kfid}:{external_userid}",
+        _declined_key(open_kfid, external_userid),
+        _revoked_key(open_kfid, external_userid),
     ]
     pattern_prefixes = [
         f"{_WELCOME_FALLBACK_PREFIX}{open_kfid}:{external_userid}:",
@@ -440,6 +527,7 @@ def export_user_data(open_kfid: str, external_userid: str) -> dict:
         "session": session_get(user_id) or None,
         "profile": profile_get(open_kfid, external_userid) or None,
         "privacy_notice_accepted": privacy_notice_accepted(open_kfid, external_userid),
+        "privacy_versions": _privacy_keys_for_user(open_kfid, external_userid),
         "kv": kv or None,
         "last_agent": get_last_agent(external_userid) or None,
         "ratelimit": _ratelimit_export(external_userid),
@@ -450,17 +538,19 @@ def delete_user_data(open_kfid: str, external_userid: str) -> list[str]:
     """删除该用户的全部数据（PIPL 删除权），返回实际删除的 key 清单（类别即 key 前缀）。
     msgid 去重键按消息存储无法按用户枚举，不删除（1800s 自然过期）。"""
     user_id = f"{open_kfid}:{external_userid}"
+    privacy_keys = _privacy_keys_for_user(open_kfid, external_userid)
     keys = [
         f"{SESSION_PREFIX}{user_id}",
         f"{_PROFILE_PREFIX}{open_kfid}:{external_userid}",
-        _privacy_key(open_kfid, external_userid),
-        _legacy_privacy_key(open_kfid, external_userid),
+        *privacy_keys,
         f"{_AGENT_PREFIX}{external_userid}",
         f"{RATELIMIT_PREFIX}{external_userid}",
         *_user_kv_keys(open_kfid, external_userid),
     ]
     deleted: list[str] = []
     r = _get_redis()
+    if not r and _redis_failed:
+        raise RuntimeError("redis_unavailable")
     if r:
         try:
             for key in keys:
@@ -469,16 +559,14 @@ def delete_user_data(open_kfid: str, external_userid: str) -> list[str]:
             return deleted
         except Exception as e:
             _redis_down(e)
+            raise RuntimeError("redis_unavailable") from e
     # 内存模式：会话 / 档案 / 隐私授权 / 接待人绑定 / 限流 / kv
     if _inmem_sessions.pop(user_id, None) is not None:
         deleted.append(f"{SESSION_PREFIX}{user_id}")
     _inmem_session_ttl.pop(user_id, None)
     if _inmem_profiles.pop(f"{_PROFILE_PREFIX}{open_kfid}:{external_userid}", None) is not None:
         deleted.append(f"{_PROFILE_PREFIX}{open_kfid}:{external_userid}")
-    for privacy_key in (
-        _privacy_key(open_kfid, external_userid),
-        _legacy_privacy_key(open_kfid, external_userid),
-    ):
+    for privacy_key in privacy_keys:
         if _inmem_privacy.pop(privacy_key, None) is not None:
             deleted.append(privacy_key)
     if _inmem_last_agent.pop(external_userid, None) is not None:

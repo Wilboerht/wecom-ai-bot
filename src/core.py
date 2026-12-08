@@ -108,6 +108,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+MESSAGE_MAX_AGE_SECONDS = int(getattr(config, "MESSAGE_MAX_AGE_SECONDS", 900) or 900)
 
 # 同一用户的 KF 消息串行处理（PM2 instances=1）；多 worker 部署需改 Redis 分布式锁
 _user_locks: dict[tuple[str, str], list] = {}
@@ -332,6 +333,57 @@ def _is_privacy_decline(text: str) -> bool:
     return _normalize_consent_text(text) in {"不同意", "拒绝", "不同意隐私政策", "不同意处理"}
 
 
+_CONSENT_ACCEPT_PHRASES = {
+    "同意",
+    "已同意",
+    "同意并授权",
+    "同意隐私政策",
+    "同意处理",
+    "同意啊",
+    "好的",
+    "可以",
+    "行",
+}
+_CONSENT_DECLINE_PHRASES = {
+    "不同意",
+    "拒绝",
+    "不同意隐私政策",
+    "不同意处理",
+    "不授权",
+}
+_CONSENT_WITHDRAW_PHRASES = (
+    "撤回同意",
+    "取消同意",
+    "撤回授权",
+    "取消授权",
+    "撤回隐私",
+    "撤回处理",
+)
+
+
+def _is_privacy_consent(text: str) -> bool:
+    normalized = _normalize_consent_text(text)
+    if normalized in _CONSENT_ACCEPT_PHRASES:
+        return True
+    return "同意" in normalized and "不同意" not in normalized and len(normalized) <= 8
+
+
+def _is_privacy_decline(text: str) -> bool:
+    normalized = _normalize_consent_text(text)
+    if normalized in _CONSENT_DECLINE_PHRASES:
+        return True
+    return (
+        normalized.startswith("不同意") or normalized.startswith("拒绝")
+    ) and len(normalized) <= 12
+
+
+def _is_privacy_withdraw(text: str) -> bool:
+    normalized = _normalize_consent_text(text)
+    if normalized in {"不同意", "拒绝"}:
+        return True
+    return any(phrase in normalized for phrase in _CONSENT_WITHDRAW_PHRASES)
+
+
 def process_kf_messages(token: str, open_kfid: str) -> None:
     """拉取并处理微信客服消息，支持分页
 
@@ -516,7 +568,7 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
             msgtype = msg.get("msgtype", "unknown")
             # 安全层：永不上报图片/语音到 Redis 或日志，只记类型
             logger.info("KF media received: type=%s user=%s (content NOT stored)", msgtype, mask_id(external_userid))
-            if state in (0, 1) and not transferred and (not send_time or time.time() - send_time < 120):
+            if state in (0, 1) and not transferred and (not send_time or time.time() - send_time < MESSAGE_MAX_AGE_SECONDS):
                 if not _do_send_kf(open_kfid, external_userid, copy.KF_MEDIA_UNSUPPORTED):
                     store.msgid_release(msg_id)
             return
@@ -541,11 +593,60 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
             # 该判断必须先于限流，否则人工接待中机器人会插嘴限流提示
             return
 
-        if send_time and time.time() - send_time > 120:
+        if send_time and time.time() - send_time > MESSAGE_MAX_AGE_SECONDS:
+            logger.warning(
+                "KF stale message dropped: user=%s age=%ss",
+                mask_id(external_userid),
+                int(time.time() - send_time),
+            )
             return
 
         # 排队（2）/已结束（4）状态机器人完全静默，不发限流/媒体提示
         if state not in (0, 1):
+            return
+
+        accepted = store.privacy_notice_accepted(open_kfid, external_userid)
+        if accepted and _is_privacy_withdraw(user_text):
+            store.privacy_notice_revoke(open_kfid, external_userid)
+            from .kf_consent import record_event
+
+            record_event(
+                open_kfid,
+                external_userid,
+                "REVOKED",
+                store.PRIVACY_NOTICE_VERSION,
+            )
+            _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_DECLINED_TEXT)
+            return
+        if not accepted and _is_privacy_consent(user_text):
+            store.privacy_notice_accept(open_kfid, external_userid)
+            from .kf_consent import record_event
+
+            record_event(
+                open_kfid,
+                external_userid,
+                "GRANTED",
+                store.PRIVACY_NOTICE_VERSION,
+            )
+            _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_ACCEPTED_TEXT)
+            return
+        if not accepted and _is_privacy_decline(user_text):
+            store.privacy_notice_decline(open_kfid, external_userid)
+            from .kf_consent import record_event
+
+            record_event(
+                open_kfid,
+                external_userid,
+                "REVOKED",
+                store.PRIVACY_NOTICE_VERSION,
+            )
+            _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_DECLINED_TEXT)
+            return
+        if not accepted and store.privacy_notice_declined(open_kfid, external_userid):
+            notice_key = f"privacy-declined-sent:{open_kfid}:{external_userid}"
+            if not store.kv_get(notice_key):
+                _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_REQUIRED_TEXT)
+                store.kv_set(notice_key, "1", 3600)
             return
 
         # 转人工诉求豁免限流：先判转人工，命中直接转，避免被限流拦截
@@ -677,6 +778,7 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
     # 避免每次从头拉取导致第 500 条以后的消息长期饥饿。
     cursor_key = f"kf:cursor:{open_kfid}"
     cursor = store.kv_get(cursor_key)
+    store.clear_released_msgids()
     try:
         for _ in range(50):
             try:
@@ -715,6 +817,15 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
                     mid = msg.get("msgid", "")
                     if mid:
                         store.msgid_release(mid)
+
+            released_msgids = store.take_released_msgids()
+            if released_msgids:
+                logger.warning(
+                    "KF 单条消息失败，保留 cursor 等待队列重试: open_kfid=%s count=%d",
+                    open_kfid,
+                    len(released_msgids),
+                )
+                raise RuntimeError("kf_message_batch_failed")
 
             next_cursor = data.get("next_cursor", "")
             if next_cursor:

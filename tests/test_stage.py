@@ -250,7 +250,8 @@ class TestReviewDueDedup:
         monkeypatch.setattr("src.core.store.profile_update", lambda *a, **k: None)
         monkeypatch.setattr("src.core.chat", lambda messages: "好的，先做复评。")
 
-        core.process_kf_messages("t1", kfid)
+        with pytest.raises(RuntimeError, match="kf_message_batch_failed"):
+            core.process_kf_messages("t1", kfid)
         assert store.kv_get(f"review-due:{kfid}:{euid}:2025-01-01") == ""
 
 class TestStageStateMachine:

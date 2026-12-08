@@ -1,8 +1,12 @@
 """PII 导出/删除通道测试（内存模式；Redis 真实路径见 test_store_redis.py::TestPiiExportDeleteRedis）"""
 
+import json
+import time
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from src import kf_consent
 from src.ai import store
 from src.main import app
 
@@ -156,6 +160,45 @@ class TestDelete:
         assert data["session"] is None
         assert data["kv"] is None
         assert data["ratelimit"] is None
+
+    @pytest.mark.asyncio
+    async def test_delete_purges_outbox_and_all_privacy_versions(self, client, internal_key):
+        kf_consent._inmem_outbox.clear()
+        kf_consent._inmem_outbox.append(
+            json.dumps(
+                {
+                    "path": "/api/internal/kf/consent-event",
+                    "payload": {"openKfid": KFID, "externalUserId": EUID},
+                },
+                ensure_ascii=False,
+            )
+        )
+        kf_consent._inmem_outbox.append(
+            json.dumps(
+                {
+                    "path": "/api/internal/kf/consent-event",
+                    "payload": {"openKfid": KFID, "externalUserId": "other"},
+                },
+                ensure_ascii=False,
+            )
+        )
+        old_key = f"privacy:2020-01-01:{KFID}:{EUID}"
+        store._inmem_privacy[old_key] = time.time() + 100
+        try:
+            resp = await client.post(
+                "/api/pii/delete",
+                params={"open_kfid": KFID, "external_userid": EUID},
+                headers={"x-internal-key": KEY},
+            )
+            assert resp.status_code == 200
+            remaining = [json.loads(raw) for raw in kf_consent._inmem_outbox]
+            assert all(
+                item["payload"].get("externalUserId") != EUID for item in remaining
+            )
+            assert old_key not in store._inmem_privacy
+        finally:
+            kf_consent._inmem_outbox.clear()
+            store._inmem_privacy.pop(old_key, None)
 
     @pytest.mark.asyncio
     async def test_delete_unknown_user_empty_list(self, client, internal_key):
