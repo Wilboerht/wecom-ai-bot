@@ -14,8 +14,12 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from . import keys as keyfmt
+from .compliance import sanitize_reply
 from .config import config
 from .ai import store
+from .domain.render import send_kf_text, split_kf_content
+from .links import shorten_text
 from .log_utils import mask_id
 
 logger = logging.getLogger(__name__)
@@ -259,11 +263,13 @@ def build_welcome_text(report: dict) -> str:
     if not isinstance(q, dict):
         q = {}
 
-    def _q(key: str) -> str:
-        value = q.get(key)
-        return str(value) if value else "暂未填写"
+    def _short(value, limit: int = 100) -> str:
+        return " ".join(str(value).split())[:limit] if value else "暂未填写"
 
-    concerns = _as_str_list(q.get("primaryConcerns"))
+    def _q(key: str) -> str:
+        return _short(q.get(key))
+
+    concerns = [item[:50] for item in _as_str_list(q.get("primaryConcerns"))]
     gender_label = {"male": "男", "female": "女"}.get(gender, "暂未填写")
     tested_at = _report_date(report)
 
@@ -284,13 +290,16 @@ def build_welcome_text(report: dict) -> str:
         "",
         "请确认上述信息，如需调整，直接告诉我就好哦~",
     ]
-    return "\n".join(lines)
+    content, banned_hits = sanitize_reply("\n".join(lines))
+    if banned_hits:
+        logger.warning("Welcome 命中广告法禁语已替换: words=%s", banned_hits)
+    content = shorten_text(content, strip_unknown=True)
+    # 事件欢迎语只有一次机会，保证单条不超过企微文本上限
+    return split_kf_content(content)[0]
 
 
 # 欢迎语去重标记 TTL：7 天（远长于测肤会话的有效期，同一份报告不会重复发送）
 _WELCOME_FALLBACK_TTL = 7 * 24 * 3600
-# 标记 key 前缀与 store 的 PII 导出/删除扫描保持一致（按用户键控，可随用户数据清除）
-_WELCOME_FALLBACK_PREFIX = "welcome-fallback:"
 
 
 def _send_welcome(open_kfid: str, external_userid: str, scene_param: str, event: dict, report: dict) -> None:
@@ -307,7 +316,7 @@ def _send_welcome(open_kfid: str, external_userid: str, scene_param: str, event:
         # 内容构建失败不占用 7 天去重标记，允许下一次事件重试
         logger.warning("Welcome 内容构建失败: %s", e)
         return
-    key = f"{_WELCOME_FALLBACK_PREFIX}{open_kfid}:{external_userid}:{scene_param}"
+    key = keyfmt.welcome_fallback(open_kfid, external_userid, scene_param)
     if not store.kv_set_nx(key, "1", _WELCOME_FALLBACK_TTL):
         # 同一份报告已发过，避免用户重复点链接被刷屏
         return
@@ -326,25 +335,16 @@ def _send_welcome(open_kfid: str, external_userid: str, scene_param: str, event:
         except Exception as e:
             logger.warning("Welcome 发送失败: %s", type(e).__name__)
     if not ok:
-        # welcome_code 缺失或发送失败：降级普通 send_msg 再试一次
+        # welcome_code 缺失或发送失败：降级普通 send_msg 再试一次（超长自动拆条）
         try:
-            from .wecom.wxkf import send_message
-
-            ok = send_message(
-                corpid=config.WECOM_CORP_ID,
-                secret=config.WECOM_SECRET,
-                to_user=external_userid,
-                open_kfid=open_kfid,
-                msgtype="text",
-                content=content,
-            )
+            ok = send_kf_text(open_kfid, external_userid, content)
         except Exception as e:
             logger.warning("Welcome 补发失败: %s", type(e).__name__)
     if ok:
         logger.info("Welcome sent: user=%s session=%s", mask_id(external_userid), _mask_session(scene_param))
         # 与通用欢迎语（首条消息时发送，见 core.process_kf_messages）共用去重标记：
         # 已收到报告个性化欢迎语的用户，不再收到账号通用欢迎语
-        store.kv_set(f"welcome-sent:{open_kfid}:{external_userid}", "1", 86400 * 365)
+        store.kv_set(keyfmt.welcome_sent(open_kfid, external_userid), "1", 86400 * 365)
     else:
         # 全部失败：释放标记，允许下次事件重试
         store.kv_delete(key)
@@ -371,7 +371,7 @@ def handle_enter_session(open_kfid: str, external_userid: str, event: dict) -> b
     # 映射不依赖档案字段/Redis 写入是否成功，只要报告能解析出主站 userId 就建立。
     user_id = str(report.get("userId") or "").strip()
     if user_id:
-        store.kv_set(f"kf-user:{open_kfid}:{external_userid}", user_id, 86400 * 365)
+        store.kv_set(keyfmt.kf_user(open_kfid, external_userid), user_id, 86400 * 365)
         from .kf_consent import link_identity
 
         link_identity(open_kfid, external_userid, user_id)

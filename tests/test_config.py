@@ -93,6 +93,36 @@ class TestServiceHoursValidation:
         assert result.returncode == 0, result.stdout + result.stderr
 
 
+class TestKfAccountsTemplates:
+    def _write_files(self, tmp_path, accounts):
+        accounts_file = tmp_path / "accounts.json"
+        accounts_file.write_text(json.dumps(accounts, ensure_ascii=False), encoding="utf-8")
+        return {"KF_ACCOUNTS_FILE": str(accounts_file)}
+
+    def test_template_inheritance_accepted(self, tmp_path):
+        env = self._write_files(tmp_path, {
+            "_templates": {
+                "brand": {
+                    "welcome": "hi",
+                    "knowledge_file": "knowledge.txt",
+                    "system_prompt_file": "prompts/brand_cs.txt",
+                }
+            },
+            "_default": {"welcome": "hi"},
+            "wkTemplate": {"template": "brand"},
+        })
+        result = _import_config(env)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_missing_template_rejected(self, tmp_path):
+        env = self._write_files(tmp_path, {
+            "wkTemplate": {"template": "missing"},
+        })
+        result = _import_config(env)
+        assert result.returncode != 0
+        assert "引用了不存在的模板" in result.stdout
+
+
 class TestKfAccountsLoading:
     def test_explicit_missing_accounts_file_rejected(self, tmp_path):
         """显式配置 KF_ACCOUNTS_FILE 但文件不存在时启动失败，避免静默退化。"""

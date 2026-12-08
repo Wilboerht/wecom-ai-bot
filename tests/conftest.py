@@ -27,7 +27,22 @@ def _force_memory_store(monkeypatch):
     """测试一律走内存存储，不连真实 Redis——避免测试数据污染本地 Redis
     （如 welcome-fallback 去重标记 TTL 7 天，残留会导致后续测试被误判为已发送）。
     Redis 真实路径的覆盖见 test_store_redis.py（fakeredis）。"""
+    from src.config import config
+
+    # .env 可能配置了真实 REDIS_URL；测试用内存模式时同时清空，避免
+    # “配置了 Redis 但 _get_redis 被强制 None” 触发的隐私 fail-closed 逻辑。
+    monkeypatch.setattr(config, "REDIS_URL", "")
     monkeypatch.setattr("src.ai.store._get_redis", lambda: None)
+    monkeypatch.setattr("src.ai.store._redis_failed", False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_external_endpoints(monkeypatch):
+    """测试默认指向不可达本机端口，防止 .env 中的真实地址被意外调用。"""
+    from src.config import config
+
+    monkeypatch.setattr(config, "ADVISOR_REPORT_API_URL", "http://127.0.0.1:1/never", raising=False)
+    monkeypatch.setattr(config, "KF_MAIN_API_BASE", "http://127.0.0.1:1", raising=False)
 
 
 @pytest.fixture

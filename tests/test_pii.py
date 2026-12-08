@@ -23,8 +23,17 @@ def client():
 
 @pytest.fixture
 def internal_key(monkeypatch):
-    monkeypatch.setattr("src.main.config.INTERNAL_API_KEY", KEY)
+    monkeypatch.setattr("src.main.config.PII_INTERNAL_API_KEY", KEY)
+    monkeypatch.setattr("src.ai.store._redis_failed", False, raising=False)
     return KEY
+
+
+def _headers(key: str, kfid: str = KFID, euid: str = EUID) -> dict:
+    return {
+        "x-internal-key": key,
+        "x-open-kfid": kfid,
+        "x-external-userid": euid,
+    }
 
 
 @pytest.fixture
@@ -49,42 +58,36 @@ def seeded_user():
 class TestAuth:
     @pytest.mark.asyncio
     async def test_no_key_rejected(self, client, internal_key):
-        resp = await client.get("/api/pii/export", params={"open_kfid": KFID, "external_userid": EUID})
+        resp = await client.get("/api/pii/export", headers=_headers(""))
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
     async def test_wrong_key_rejected(self, client, internal_key):
-        resp = await client.get("/api/pii/export", params={"open_kfid": KFID, "external_userid": EUID},
-                                headers={"x-internal-key": "wrong"})
+        resp = await client.get("/api/pii/export", headers=_headers("wrong"))
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
     async def test_delete_no_key_rejected(self, client, internal_key):
-        resp = await client.post("/api/pii/delete", params={"open_kfid": KFID, "external_userid": EUID})
+        resp = await client.post("/api/pii/delete", headers=_headers(""))
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
     async def test_key_not_configured_rejected(self, client, monkeypatch):
-        """INTERNAL_API_KEY 未配置时一律拒绝（与 kf-link 一致）"""
-        monkeypatch.setattr("src.main.config.INTERNAL_API_KEY", "")
-        resp = await client.get("/api/pii/export", params={"open_kfid": KFID, "external_userid": EUID},
-                                headers={"x-internal-key": KEY})
+        """PII_INTERNAL_API_KEY 未配置时一律拒绝（与 kf-link 一致）"""
+        monkeypatch.setattr("src.main.config.PII_INTERNAL_API_KEY", "")
+        resp = await client.get("/api/pii/export", headers=_headers(KEY))
         assert resp.status_code == 401
 
 
 class TestParamValidation:
     @pytest.mark.asyncio
     async def test_invalid_open_kfid(self, client, internal_key):
-        resp = await client.get("/api/pii/export",
-                                params={"open_kfid": "bad;drop", "external_userid": EUID},
-                                headers={"x-internal-key": KEY})
+        resp = await client.get("/api/pii/export", headers=_headers(KEY, kfid="bad;drop"))
         assert resp.status_code == 400
 
     @pytest.mark.asyncio
     async def test_invalid_external_userid(self, client, internal_key):
-        resp = await client.post("/api/pii/delete",
-                                 params={"open_kfid": KFID, "external_userid": "a b"},
-                                 headers={"x-internal-key": KEY})
+        resp = await client.post("/api/pii/delete", headers=_headers(KEY, euid="a b"))
         assert resp.status_code == 400
 
     @pytest.mark.asyncio
@@ -97,23 +100,14 @@ class TestExport:
     @pytest.mark.asyncio
     async def test_export_with_headers(self, client, internal_key, seeded_user):
         """敏感标识优先走请求头，避免进入 URL/访问日志。"""
-        resp = await client.get(
-            "/api/pii/export",
-            headers={
-                "x-internal-key": KEY,
-                "x-open-kfid": KFID,
-                "x-external-userid": EUID,
-            },
-        )
+        resp = await client.get("/api/pii/export", headers=_headers(KEY))
         assert resp.status_code == 200
         assert resp.json()["external_userid"] == EUID
         assert resp.headers.get("cache-control") == "no-store"
 
     @pytest.mark.asyncio
     async def test_export_structure(self, client, internal_key, seeded_user):
-        resp = await client.get("/api/pii/export",
-                                params={"open_kfid": KFID, "external_userid": EUID},
-                                headers={"x-internal-key": KEY})
+        resp = await client.get("/api/pii/export", headers=_headers(KEY))
         assert resp.status_code == 200
         data = resp.json()
         assert data["open_kfid"] == KFID
@@ -129,10 +123,15 @@ class TestExport:
         assert data["last_agent"] is None
 
     @pytest.mark.asyncio
+    async def test_export_returns_503_when_redis_down(self, client, internal_key, monkeypatch):
+        monkeypatch.setattr("src.ai.store._get_redis", lambda: None)
+        monkeypatch.setattr("src.ai.store._redis_failed", True)
+        resp = await client.get("/api/pii/export", headers=_headers(KEY))
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
     async def test_export_empty_user(self, client, internal_key):
-        resp = await client.get("/api/pii/export",
-                                params={"open_kfid": "wkNobody", "external_userid": "wmNobody"},
-                                headers={"x-internal-key": KEY})
+        resp = await client.get("/api/pii/export", headers=_headers(KEY, "wkNobody", "wmNobody"))
         assert resp.status_code == 200
         data = resp.json()
         assert data["session"] is None
@@ -143,9 +142,7 @@ class TestExport:
 class TestDelete:
     @pytest.mark.asyncio
     async def test_delete_clears_all(self, client, internal_key, seeded_user):
-        resp = await client.post("/api/pii/delete",
-                                 params={"open_kfid": KFID, "external_userid": EUID},
-                                 headers={"x-internal-key": KEY})
+        resp = await client.post("/api/pii/delete", headers=_headers(KEY))
         assert resp.status_code == 200
         deleted = resp.json()["deleted"]
         assert set(deleted) == {
@@ -185,11 +182,7 @@ class TestDelete:
         old_key = f"privacy:2020-01-01:{KFID}:{EUID}"
         store._inmem_privacy[old_key] = time.time() + 100
         try:
-            resp = await client.post(
-                "/api/pii/delete",
-                params={"open_kfid": KFID, "external_userid": EUID},
-                headers={"x-internal-key": KEY},
-            )
+            resp = await client.post("/api/pii/delete", headers=_headers(KEY))
             assert resp.status_code == 200
             remaining = [json.loads(raw) for raw in kf_consent._inmem_outbox]
             assert all(
@@ -202,16 +195,12 @@ class TestDelete:
 
     @pytest.mark.asyncio
     async def test_delete_unknown_user_empty_list(self, client, internal_key):
-        resp = await client.post("/api/pii/delete",
-                                 params={"open_kfid": "wkNobody", "external_userid": "wmNobody"},
-                                 headers={"x-internal-key": KEY})
+        resp = await client.post("/api/pii/delete", headers=_headers(KEY, "wkNobody", "wmNobody"))
         assert resp.status_code == 200
         assert resp.json() == {"deleted": []}
 
     @pytest.mark.asyncio
     async def test_delete_via_get_not_allowed(self, client, internal_key):
         """破坏性操作不允许 GET"""
-        resp = await client.get("/api/pii/delete",
-                                params={"open_kfid": KFID, "external_userid": EUID},
-                                headers={"x-internal-key": KEY})
+        resp = await client.get("/api/pii/delete", headers=_headers(KEY))
         assert resp.status_code == 405

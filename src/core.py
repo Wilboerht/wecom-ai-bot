@@ -15,12 +15,15 @@ import logging
 import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from . import keys as keyfmt
 from .config import config
 from .log_utils import mask_id
 from .compliance import sanitize_reply
 from . import copy
 from . import metrics
+from .domain import privacy as privacy_rules
 from .domain.intent import (
     is_policy_question as _is_policy_question,
     transfer_requested as _transfer_requested,
@@ -108,7 +111,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-MESSAGE_MAX_AGE_SECONDS = int(getattr(config, "MESSAGE_MAX_AGE_SECONDS", 900) or 900)
+MESSAGE_MAX_AGE_SECONDS = config.MESSAGE_MAX_AGE_SECONDS
 
 # 同一用户的 KF 消息串行处理（PM2 instances=1）；多 worker 部署需改 Redis 分布式锁
 _user_locks: dict[tuple[str, str], list] = {}
@@ -139,36 +142,6 @@ def _user_lock(open_kfid: str, external_userid: str):
                     _user_locks.pop(key, None)
 
 
-# cache_key -> (知识库内容, 基础 prompt, 拼接结果)；知识库或 prompt 文件热加载变化即重建
-
-
-# ---- 外部 prompt 文件（mtime 热加载）----
-# filepath -> (文件 mtime, prompt 文本)；文件缺失时 mtime 记 None，只警告一次
-
-
-
-
-# ---- 系统提示词 ----
-
-
-# ---- 知识库按需路由（常驻段 + 产品FAQ段）----
-# 从产品线清单提取「正装名（昵称）」别名对，如：净透温和洁面慕斯（云朵洁面）￥680/100ml
-
-
-
-
-# ---- 注入防护 ----
-# 历史会话与用户消息均为外部输入，用 system 声明 + 定界符包裹降低提示词注入面
-
-
-
-
-
-
-
-
-
-
 # ---- 速率限制 ----
 def check_rate_limit(user_id: str, send_time: int = 0) -> bool:
     return store.ratelimit_check(user_id, send_time)
@@ -179,6 +152,20 @@ def check_rate_limit(user_id: str, send_time: int = 0) -> bool:
 # 慢响应会导致用户完全收不到回复。因此公众号路径给 AI 4.5s 预算且不重试：
 # 超时也保证 5s 内返回兜底文案（微信收到响应即视为成功，不会重推）
 _WX_AI_TIMEOUT = 4.5
+_WX_PASSIVE_MAX_BYTES = 2000
+
+
+def _truncate_passive_reply(text: str, max_bytes: int = _WX_PASSIVE_MAX_BYTES) -> str:
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    out: list[str] = []
+    size = 0
+    for ch in text:
+        size += len(ch.encode("utf-8"))
+        if size > max_bytes:
+            break
+        out.append(ch)
+    return "".join(out)
 
 
 def process_message(message) -> str | None:
@@ -213,10 +200,37 @@ def process_message(message) -> str | None:
             return None
 
         user_id = message.from_user
+        wx_scope = f"wx:{getattr(message, 'to_user', '') or 'official'}"
+        try:
+            accepted = store.privacy_notice_accepted(wx_scope, user_id)
+        except RuntimeError:
+            if claim_key:
+                store.msgid_release(claim_key)
+            return copy.WX_AI_UNAVAILABLE
+        if not accepted:
+            notice_key = keyfmt.privacy_notice_sent(wx_scope, user_id)
+            notice_sent = bool(store.kv_get(notice_key))
+            if _is_privacy_consent(user_text) and notice_sent:
+                store.privacy_notice_accept(wx_scope, user_id)
+                return copy.PRIVACY_CONSENT_ACCEPTED_TEXT
+            if _is_privacy_decline(user_text) and notice_sent:
+                store.privacy_notice_decline(wx_scope, user_id)
+                return copy.PRIVACY_CONSENT_DECLINED_TEXT
+            if _is_privacy_withdraw(user_text):
+                store.privacy_notice_revoke(wx_scope, user_id)
+                return copy.PRIVACY_CONSENT_DECLINED_TEXT
+            if not notice_sent:
+                store.kv_set(notice_key, "1", PRIVACY_NOTICE_SENT_TTL)
+                return copy.PRIVACY_NOTICE_TEXT
+            return copy.PRIVACY_CONSENT_REQUIRED_TEXT
+        if check_rate_limit(f"wx:{user_id}", int(getattr(message, "create_time", 0) or 0)):
+            metrics.inc(metrics.RATELIMIT_HIT)
+            return copy.RATELIMIT_HINT
+
         history = store.session_get(user_id)
         # 注入防护：system 声明 + 用户消息定界符包裹；今天日期供随访承诺计算
         messages = [{"role": "system", "content": get_system_prompt() + "\n\n" + _today_line() + "\n\n" + _service_hours_line() + "\n\n" + _INJECTION_NOTE}]
-        messages.extend(history)
+        messages.extend(_wrap_history(history))
         messages.append({"role": "user", "content": wrap_user_text(user_text)})
 
         try:
@@ -241,7 +255,7 @@ def process_message(message) -> str | None:
 
         store.session_add(user_id, "user", user_text)
         store.session_add(user_id, "assistant", reply)
-        return reply
+        return _truncate_passive_reply(reply)
 
     return copy.WX_MEDIA_UNSUPPORTED
 
@@ -321,67 +335,47 @@ PRIVACY_CONSENT_ACCEPTED_TEXT = copy.PRIVACY_CONSENT_ACCEPTED_TEXT
 PRIVACY_CONSENT_DECLINED_TEXT = copy.PRIVACY_CONSENT_DECLINED_TEXT
 PRIVACY_CONSENT_REQUIRED_TEXT = copy.PRIVACY_CONSENT_REQUIRED_TEXT
 
-def _normalize_consent_text(text: str) -> str:
-    return (text or "").strip().strip("。！!，,；;：: 　")
+# 兼容旧引用：隐私判定统一由 domain.privacy 提供
+_is_privacy_consent = privacy_rules.is_consent
+_is_privacy_decline = privacy_rules.is_decline
+_is_privacy_withdraw = privacy_rules.is_withdraw
+
+# 隐私告知送达标记：明显长于会话，保证用户在一次会话周期内看过告知；
+# 提醒标记只用于“已告知但未同意”的每小时提醒去重。
+PRIVACY_NOTICE_SENT_TTL = 7 * 24 * 3600
+PRIVACY_REMINDER_TTL = 3600
 
 
-def _is_privacy_consent(text: str) -> bool:
-    return _normalize_consent_text(text) in {"同意", "我同意", "同意并继续", "同意隐私政策", "同意处理"}
+def _ensure_welcome(account: dict, open_kfid: str, external_userid: str) -> None:
+    """首次会话欢迎语（与测肤报告个性化欢迎语共用去重标记）。"""
+    welcome = (account.get("welcome") or "").strip()
+    if not welcome:
+        return
+    key = keyfmt.welcome_sent(open_kfid, external_userid)
+    if store.kv_get(key):
+        return
+    if _do_send_kf(open_kfid, external_userid, welcome):
+        store.kv_set(key, "1", 86400 * 365)
 
 
-def _is_privacy_decline(text: str) -> bool:
-    return _normalize_consent_text(text) in {"不同意", "拒绝", "不同意隐私政策", "不同意处理"}
-
-
-_CONSENT_ACCEPT_PHRASES = {
-    "同意",
-    "已同意",
-    "同意并授权",
-    "同意隐私政策",
-    "同意处理",
-    "同意啊",
-    "好的",
-    "可以",
-    "行",
-}
-_CONSENT_DECLINE_PHRASES = {
-    "不同意",
-    "拒绝",
-    "不同意隐私政策",
-    "不同意处理",
-    "不授权",
-}
-_CONSENT_WITHDRAW_PHRASES = (
-    "撤回同意",
-    "取消同意",
-    "撤回授权",
-    "取消授权",
-    "撤回隐私",
-    "撤回处理",
-)
-
-
-def _is_privacy_consent(text: str) -> bool:
-    normalized = _normalize_consent_text(text)
-    if normalized in _CONSENT_ACCEPT_PHRASES:
+def _ensure_privacy_notice(open_kfid: str, external_userid: str) -> bool:
+    """发送隐私告知；已发送或本次发送成功返回 True，发送失败返回 False。"""
+    key = keyfmt.privacy_notice_sent(open_kfid, external_userid)
+    if store.kv_get(key):
         return True
-    return "同意" in normalized and "不同意" not in normalized and len(normalized) <= 8
+    if not _do_send_kf(open_kfid, external_userid, PRIVACY_NOTICE_TEXT):
+        return False
+    store.kv_set(key, "1", PRIVACY_NOTICE_SENT_TTL)
+    return True
 
 
-def _is_privacy_decline(text: str) -> bool:
-    normalized = _normalize_consent_text(text)
-    if normalized in _CONSENT_DECLINE_PHRASES:
-        return True
-    return (
-        normalized.startswith("不同意") or normalized.startswith("拒绝")
-    ) and len(normalized) <= 12
-
-
-def _is_privacy_withdraw(text: str) -> bool:
-    normalized = _normalize_consent_text(text)
-    if normalized in {"不同意", "拒绝"}:
-        return True
-    return any(phrase in normalized for phrase in _CONSENT_WITHDRAW_PHRASES)
+def _send_privacy_reminder(open_kfid: str, external_userid: str) -> None:
+    """已告知但未同意：每小时最多提醒一次，避免刷屏。"""
+    key = keyfmt.privacy_reminder_sent(open_kfid, external_userid)
+    if store.kv_get(key):
+        return
+    if _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_REQUIRED_TEXT):
+        store.kv_set(key, "1", PRIVACY_REMINDER_TTL)
 
 
 def process_kf_messages(token: str, open_kfid: str) -> None:
@@ -561,14 +555,19 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
             return
 
         # 转人工跨批次标记: 转接成功后 state=3 生效有延迟, 300s 内按人工接待对待
-        transferred = bool(store.kv_get(f"kf:transferred:{open_kfid}:{external_userid}"))
+        transferred = bool(store.kv_get(keyfmt.transferred(open_kfid, external_userid)))
 
-        # 非文本消息 — 只记录元信息不存内容，仅对2分钟内的发一次引导
+        # 非文本消息 — 只记录元信息不存内容；未同意用户先收到隐私告知，而不是媒体引导
         if msg.get("msgtype") != "text":
             msgtype = msg.get("msgtype", "unknown")
             # 安全层：永不上报图片/语音到 Redis 或日志，只记类型
             logger.info("KF media received: type=%s user=%s (content NOT stored)", msgtype, mask_id(external_userid))
             if state in (0, 1) and not transferred and (not send_time or time.time() - send_time < MESSAGE_MAX_AGE_SECONDS):
+                if not store.privacy_notice_accepted(open_kfid, external_userid):
+                    _ensure_welcome(account, open_kfid, external_userid)
+                    if not _ensure_privacy_notice(open_kfid, external_userid):
+                        store.msgid_release(msg_id)
+                    return
                 if not _do_send_kf(open_kfid, external_userid, copy.KF_MEDIA_UNSUPPORTED):
                     store.msgid_release(msg_id)
             return
@@ -605,7 +604,10 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
         if state not in (0, 1):
             return
 
+        transfer_hit = _transfer_requested(user_text, transfer_keywords) and not _is_policy_question(user_text)
         accepted = store.privacy_notice_accepted(open_kfid, external_userid)
+        notice_key = keyfmt.privacy_notice_sent(open_kfid, external_userid)
+
         if accepted and _is_privacy_withdraw(user_text):
             store.privacy_notice_revoke(open_kfid, external_userid)
             from .kf_consent import record_event
@@ -618,165 +620,170 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
             )
             _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_DECLINED_TEXT)
             return
-        if not accepted and _is_privacy_consent(user_text):
-            store.privacy_notice_accept(open_kfid, external_userid)
-            from .kf_consent import record_event
 
-            record_event(
-                open_kfid,
-                external_userid,
-                "GRANTED",
-                store.PRIVACY_NOTICE_VERSION,
-            )
-            _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_ACCEPTED_TEXT)
-            return
-        if not accepted and _is_privacy_decline(user_text):
-            store.privacy_notice_decline(open_kfid, external_userid)
-            from .kf_consent import record_event
+        if not accepted:
+            # 未同意前先确保用户真正看到隐私告知；告知未送达时绝不记录同意
+            if _is_privacy_consent(user_text):
+                if not store.kv_get(notice_key):
+                    _ensure_welcome(account, open_kfid, external_userid)
+                    if not _ensure_privacy_notice(open_kfid, external_userid):
+                        store.msgid_release(msg_id)
+                    return
+                store.privacy_notice_accept(open_kfid, external_userid)
+                from .kf_consent import record_event
 
-            record_event(
-                open_kfid,
-                external_userid,
-                "REVOKED",
-                store.PRIVACY_NOTICE_VERSION,
-            )
-            _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_DECLINED_TEXT)
-            return
-        if not accepted and store.privacy_notice_declined(open_kfid, external_userid):
-            notice_key = f"privacy-declined-sent:{open_kfid}:{external_userid}"
+                record_event(
+                    open_kfid,
+                    external_userid,
+                    "GRANTED",
+                    store.PRIVACY_NOTICE_VERSION,
+                )
+                _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_ACCEPTED_TEXT)
+                _replay_pending_enter_session(open_kfid, external_userid)
+                return
+
+            if _is_privacy_decline(user_text):
+                if not store.kv_get(notice_key):
+                    _ensure_welcome(account, open_kfid, external_userid)
+                    if not _ensure_privacy_notice(open_kfid, external_userid):
+                        store.msgid_release(msg_id)
+                    return
+                store.privacy_notice_decline(open_kfid, external_userid)
+                from .kf_consent import record_event
+
+                record_event(
+                    open_kfid,
+                    external_userid,
+                    "REVOKED",
+                    store.PRIVACY_NOTICE_VERSION,
+                )
+                _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_DECLINED_TEXT)
+                return
+
+            if store.privacy_notice_declined(open_kfid, external_userid):
+                _send_privacy_reminder(open_kfid, external_userid)
+                return
+
+            if transfer_hit:
+                # 转人工豁免“先同意后咨询”，但先发送隐私告知，客户仍可在人工服务中行使权利
+                _ensure_welcome(account, open_kfid, external_userid)
+                _ensure_privacy_notice(open_kfid, external_userid)
+                metrics.inc(metrics.TRANSFER_REQUESTED)
+                ctx = _merge_flow_context(external_userid, user_text)
+                if _handle_kf_transfer(open_kfid, external_userid, candidates, ctx):
+                    _transferred_in_batch.add(external_userid)
+                    store.kv_delete(_order_flow_key(open_kfid, external_userid))
+                return
+
+            _ensure_welcome(account, open_kfid, external_userid)
             if not store.kv_get(notice_key):
-                _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_REQUIRED_TEXT)
-                store.kv_set(notice_key, "1", 3600)
+                if not _ensure_privacy_notice(open_kfid, external_userid):
+                    store.msgid_release(msg_id)
+                return
+            _send_privacy_reminder(open_kfid, external_userid)
             return
 
-        # 转人工诉求豁免限流：先判转人工，命中直接转，避免被限流拦截
-        transfer_hit = _transfer_requested(user_text, transfer_keywords) and not _is_policy_question(user_text)
-
+        # 已同意用户：转人工诉求豁免限流，先判转人工，命中直接转
         if not transfer_hit and check_rate_limit(external_userid, send_time):
             metrics.inc(metrics.RATELIMIT_HIT)
             if not _do_send_kf(open_kfid, external_userid, copy.RATELIMIT_HINT):
                 store.msgid_release(msg_id)
             return
 
-        if state in (0, 1):
-            # 首次会话：先发账号欢迎语（welcome-sent 标记与测肤报告个性化欢迎语共用去重），
-            # 再发隐私声明并标记，继续咨询即视为同意
-            if not store.privacy_notice_accepted(open_kfid, external_userid):
-                welcome = (account.get("welcome") or "").strip()
-                welcome_key = f"welcome-sent:{open_kfid}:{external_userid}"
-                if welcome and not store.kv_get(welcome_key):
-                    if _do_send_kf(open_kfid, external_userid, welcome):
-                        store.kv_set(welcome_key, "1", 86400 * 365)
+        if transfer_hit:
+            metrics.inc(metrics.TRANSFER_REQUESTED)
+            logger.info("KF transfer triggered: user=%s text_len=%d", mask_id(external_userid), len(user_text))
+            ctx = _merge_flow_context(external_userid, user_text)
+            # 转接成功才打标记并清理订单流程上下文；失败保留，本批次后续消息也不应被静默丢弃
+            if _handle_kf_transfer(open_kfid, external_userid, candidates, ctx):
+                _transferred_in_batch.add(external_userid)
+                store.kv_delete(_order_flow_key(open_kfid, external_userid))
+            return
 
-                if _is_privacy_consent(user_text):
-                    store.privacy_notice_accept(open_kfid, external_userid)
-                    from .kf_consent import record_event
+        # 订单查询引导流程：先问购买渠道，再问订单号，收集齐转人工
+        if _handle_order_inquiry(external_userid, user_text):
+            return
 
-                    record_event(
-                        open_kfid,
-                        external_userid,
-                        "GRANTED",
-                        store.PRIVACY_NOTICE_VERSION,
-                    )
-                    _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_ACCEPTED_TEXT)
-                    return
-                if _is_privacy_decline(user_text):
-                    _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_DECLINED_TEXT)
-                    return
-                if transfer_hit:
-                    _do_send_kf(open_kfid, external_userid, PRIVACY_NOTICE_TEXT)
-                    ctx = _merge_flow_context(external_userid, user_text)
-                    if _handle_kf_transfer(open_kfid, external_userid, candidates, ctx):
-                        _transferred_in_batch.add(external_userid)
-                        store.kv_delete(_order_flow_key(open_kfid, external_userid))
-                    return
+        # AI 回复
+        session_key = f"{open_kfid}:{external_userid}"
+        history = store.session_get(session_key)
 
-                notice_key = f"privacy-notice-sent:{open_kfid}:{external_userid}"
-                if not store.kv_get(notice_key):
-                    if _do_send_kf(open_kfid, external_userid, PRIVACY_NOTICE_TEXT):
-                        store.kv_set(notice_key, "1", 3600)
-                else:
-                    _do_send_kf(open_kfid, external_userid, copy.PRIVACY_CONSENT_REQUIRED_TEXT)
-                return
+        # 注入用户档案（key 白名单/截断防护 + 阶段状态块 + 复评日检测，见 build_profile_block；
+        # 与 golden 测试用例共用同一函数保证行为一致）
+        profile = store.profile_get(open_kfid, external_userid)
+        profile_text = build_profile_block(profile, session_key)
 
-            if transfer_hit:
-                metrics.inc(metrics.TRANSFER_REQUESTED)
-                logger.info("KF transfer triggered: user=%s text_len=%d", mask_id(external_userid), len(user_text))
-                ctx = _merge_flow_context(external_userid, user_text)
-                # 转接成功才打标记并清理订单流程上下文；失败保留，本批次后续消息也不应被静默丢弃
-                if _handle_kf_transfer(open_kfid, external_userid, candidates, ctx):
-                    _transferred_in_batch.add(external_userid)
-                    store.kv_delete(_order_flow_key(open_kfid, external_userid))
-                return
+        # 品牌客服知识库按需路由 + 档案定界符 + 注入防护（声明放在最后）
+        messages = [{"role": "system", "content": build_system_content(open_kfid, user_text, history, profile_text)}]
+        messages.extend(_wrap_history(history))
+        messages.append({"role": "user", "content": wrap_user_text(user_text)})
 
-            # 订单查询引导流程：先问购买渠道，再问订单号，收集齐转人工
-            if _handle_order_inquiry(external_userid, user_text):
-                return
-
-            # AI 回复
-            session_key = f"{open_kfid}:{external_userid}"
-            history = store.session_get(session_key)
-
-            # 注入用户档案（key 白名单/截断防护 + 阶段状态块 + 复评日检测，见 build_profile_block；
-            # 与 golden 测试用例共用同一函数保证行为一致）
-            profile = store.profile_get(open_kfid, external_userid)
-            profile_text = build_profile_block(profile, session_key)
-
-            # 品牌客服知识库按需路由 + 档案定界符 + 注入防护（声明放在最后）
-            messages = [{"role": "system", "content": build_system_content(open_kfid, user_text, history, profile_text)}]
-            messages.extend(history)
-            messages.append({"role": "user", "content": wrap_user_text(user_text)})
-
-            try:
-                reply = chat(messages)
-            except AIServiceError:
-                # AI 失败：不主动转人工（客户没有提出该诉求），发一次繁忙提示并保留 msgid 认领——
-                # 企微重推因已认领而跳过，不会重复发提示；AI 恢复后客户再发一条即可正常咨询。
-                # 提示语发送失败才回滚认领，允许重推后重试
-                metrics.inc(metrics.AI_FAILURE)
-                if not _do_send_kf(open_kfid, external_userid, copy.KF_AI_BUSY):
-                    store.msgid_release(msg_id)
-                return
-
-            # 广告法禁语后置兜底：命中替换为合规表述（在提取档案/写历史之前，
-            # 让历史记录与档案值同样是合规文本）
-            reply, banned_hits = sanitize_reply(reply)
-            if banned_hits:
-                metrics.inc(metrics.BANNED_SANITIZED)
-                logger.warning("命中广告法禁语已替换: user=%s words=%s", mask_id(external_userid), banned_hits)
-
-            # 清洗后的回复（含档案标签）写入历史，与既往上下文格式保持一致
-            history_reply = reply
-
-            # 提取并保存用户档案
-            reply = _save_profile_from_reply(open_kfid, external_userid, reply)
-
-            # 硬性清理 Markdown 语法
-            reply = _strip_markdown(reply)
-
-            # 长购买链接替换为短链
-            reply = shorten_text(reply)
-
-            # 先发送成功再写历史：发送失败回滚 msgid 允许重推，避免历史重复堆叠同一提问
-            if not _do_send_kf(open_kfid, external_userid, reply, msg_id):
+        try:
+            reply = chat(messages)
+        except AIServiceError:
+            # AI 失败：不主动转人工（客户没有提出该诉求），发一次繁忙提示并保留 msgid 认领——
+            # 企微重推因已认领而跳过，不会重复发提示；AI 恢复后客户再发一条即可正常咨询。
+            # 提示语发送失败才回滚认领，允许重推后重试
+            metrics.inc(metrics.AI_FAILURE)
+            if not _do_send_kf(open_kfid, external_userid, copy.KF_AI_BUSY):
                 store.msgid_release(msg_id)
-                return
-            metrics.inc(metrics.AI_REPLY_OK)
-            # 复评指令触达落库：仅在回复成功发出后标记（同一随访周期不再注入复评指令）；
-            # AI/发送失败不标记，企微重推后本周期复评仍会触发
-            if "今天是阶段复评日" in profile_text:
-                follow = str(profile.get("随访时间") or "").strip()
-                store.kv_set(f"{_REVIEW_DUE_PREFIX}{session_key}:{follow}", "1", _REVIEW_DUE_TTL)
-                metrics.inc(metrics.REVIEW_TRIGGERED)
-                logger.info("复评指令已触达: user=%s", mask_id(external_userid))
-            store.session_add(session_key, "user", user_text, ttl=account.get("session_ttl", 0))
-            store.session_add(session_key, "assistant", history_reply, ttl=account.get("session_ttl", 0))
+            return
+
+        # 广告法禁语后置兜底：命中替换为合规表述（在提取档案/写历史之前，
+        # 让历史记录与档案值同样是合规文本）
+        reply, banned_hits = sanitize_reply(reply)
+        if banned_hits:
+            metrics.inc(metrics.BANNED_SANITIZED)
+            logger.warning("命中广告法禁语已替换: user=%s words=%s", mask_id(external_userid), banned_hits)
+
+        # 清洗后的回复（含档案标签）写入历史，与既往上下文格式保持一致
+        history_reply = reply
+
+        # 提取并保存用户档案
+        reply = _save_profile_from_reply(open_kfid, external_userid, reply)
+
+        # 硬性清理 Markdown 语法
+        reply = _strip_markdown(reply)
+
+        # 长购买链接替换为短链
+        reply = shorten_text(reply, strip_unknown=True)
+
+        # 先发送成功再写历史：发送失败回滚 msgid 允许重推，避免历史重复堆叠同一提问
+        if not _do_send_kf(open_kfid, external_userid, reply, msg_id):
+            store.msgid_release(msg_id)
+            return
+        metrics.inc(metrics.AI_REPLY_OK)
+        # 复评指令触达落库：仅在回复成功发出后标记（同一随访周期不再注入复评指令）；
+        # AI/发送失败不标记，企微重推后本周期复评仍会触发
+        if "今天是阶段复评日" in profile_text:
+            follow = str(profile.get("随访时间") or "").strip()
+            store.kv_set(f"{_REVIEW_DUE_PREFIX}{session_key}:{follow}", "1", _REVIEW_DUE_TTL)
+            metrics.inc(metrics.REVIEW_TRIGGERED)
+            logger.info("复评指令已触达: user=%s", mask_id(external_userid))
+        store.session_add(session_key, "user", user_text, ttl=account.get("session_ttl", 0))
+        store.session_add(session_key, "assistant", history_reply, ttl=account.get("session_ttl", 0))
 
         # state 2/4 不做处理，等下次回调
 
+    def _process_message_safely(msg: dict) -> None:
+        try:
+            _process_one(msg)
+        except Exception as e:
+            # 单条失败不拖垮整批；回滚认领允许企微重推后重试
+            logger.error("KF 单条消息处理异常: msgid=%s err=%s", msg.get("msgid", ""), e)
+            mid = msg.get("msgid", "")
+            if mid:
+                store.msgid_release(mid)
+
+    def _process_user_group(euid: str, group: list[dict]) -> None:
+        # 同一用户严格串行；不同用户由上层线程池并发
+        with _user_lock(open_kfid, euid):
+            for item in group:
+                _process_message_safely(item)
+
     # 游标持久化到 Redis/内存：积压超过单次页数时，下一次回调从上次位置继续，
     # 避免每次从头拉取导致第 500 条以后的消息长期饥饿。
-    cursor_key = f"kf:cursor:{open_kfid}"
+    cursor_key = keyfmt.cursor(open_kfid)
     cursor = store.kv_get(cursor_key)
     store.clear_released_msgids()
     try:
@@ -799,24 +806,33 @@ def process_kf_messages(token: str, open_kfid: str) -> None:
                     continue
                 raise
 
+            groups: dict[str, list[dict]] = {}
             for msg in data.get("msg_list", []):
                 euid = msg.get("external_userid") or ""
                 event = msg.get("event")
                 if not euid and isinstance(event, dict):
                     euid = event.get("external_userid") or ""
-                try:
-                    # 同一用户的消息/事件串行处理，避免历史、档案、转人工竞态
-                    if euid:
-                        with _user_lock(open_kfid, euid):
-                            _process_one(msg)
-                    else:
-                        _process_one(msg)
-                except Exception as e:
-                    # 单条失败不拖垮整批；回滚认领允许企微重推后重试
-                    logger.error("KF 单条消息处理异常: msgid=%s err=%s", msg.get("msgid", ""), e)
-                    mid = msg.get("msgid", "")
-                    if mid:
-                        store.msgid_release(mid)
+                if euid:
+                    groups.setdefault(euid, []).append(msg)
+                else:
+                    _process_message_safely(msg)
+
+            tasks = list(groups.items())
+            workers = max(1, int(getattr(config, "KF_USER_CONCURRENCY", 1) or 1))
+            if len(tasks) > 1 and workers > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+                    futures = [
+                        pool.submit(_process_user_group, euid, group)
+                        for euid, group in tasks
+                    ]
+                    for future in futures:
+                        try:
+                            future.result()
+                        except Exception as e:
+                            logger.error("KF 用户分组处理异常: %s", type(e).__name__)
+            else:
+                for euid, group in tasks:
+                    _process_user_group(euid, group)
 
             released_msgids = store.take_released_msgids()
             if released_msgids:
@@ -855,8 +871,13 @@ def _handle_enter_session_event(open_kfid: str, event: dict) -> bool:
     external_userid = (event.get("external_userid") or "").strip()
     if not external_userid:
         return True
-    # 未取得明确同意前，不拉取报告、不写入档案，只发送隐私告知。
+    # 未取得明确同意前，不拉取报告、不写入档案，只缓存事件并发送隐私告知。
     if not store.privacy_notice_accepted(open_kfid, external_userid):
+        pending_key = keyfmt.pending_enter_session(open_kfid, external_userid)
+        try:
+            store.kv_set(pending_key, json.dumps(event, ensure_ascii=False), 86400)
+        except Exception:
+            logger.exception("enter_session 事件缓存失败")
         return bool(_do_send_kf(open_kfid, external_userid, PRIVACY_NOTICE_TEXT))
     try:
         from .advisor_report import handle_enter_session
@@ -869,6 +890,36 @@ def _handle_enter_session_event(open_kfid: str, event: dict) -> bool:
 
 
 
+
+
+def _wrap_history(history: list) -> list:
+    wrapped = []
+    for message in history or []:
+        item = dict(message)
+        content = str(item.get("content") or "")
+        if item.get("role") == "user":
+            item["content"] = wrap_user_text(content)
+        else:
+            item["content"] = content.replace(_USER_MSG_OPEN, "").replace(_USER_MSG_CLOSE, "")
+        wrapped.append(item)
+    return wrapped
+
+
+def _replay_pending_enter_session(open_kfid: str, external_userid: str) -> None:
+    key = keyfmt.pending_enter_session(open_kfid, external_userid)
+    raw = store.kv_get(key)
+    if not raw:
+        return
+    store.kv_delete(key)
+    try:
+        event = json.loads(raw)
+        from .advisor_report import handle_enter_session
+
+        if not handle_enter_session(open_kfid, external_userid, event):
+            store.kv_set(key, raw, 86400)
+    except Exception:
+        logger.exception("enter_session 事件重放失败")
+        store.kv_set(key, raw, 86400)
 
 
 def _order_transfer_candidates(candidates: list, last: str) -> list:
@@ -933,7 +984,7 @@ def _handle_kf_transfer(open_kfid: str, external_userid: str, candidates: list, 
     metrics.inc(metrics.TRANSFER_SUCCESS)
     store.set_last_agent(external_userid, chosen)
     # 跨批次标记: state=3 生效有延迟, TTL 内命中则机器人不再回复（消息处理开头检查）
-    store.kv_set(f"kf:transferred:{open_kfid}:{external_userid}", "1", TRANSFERRED_MARK_TTL)
+    store.kv_set(keyfmt.transferred(open_kfid, external_userid), "1", TRANSFERRED_MARK_TTL)
     # 客户侧只看到转接提示；问题上下文通过企业微信应用消息单独发给客服
     _do_send_kf(open_kfid, external_userid, copy.TRANSFER_IN_PROGRESS)
     if user_text:
@@ -959,63 +1010,4 @@ TRANSFERRED_MARK_TTL = 300
 
 
 def _order_flow_key(open_kfid: str, external_userid: str) -> str:
-    return f"orderflow:{open_kfid}:{external_userid}"
-
-
-# 独立成号的 11 位手机号（1[3-9] 开头，前后无其他数字）：
-# 兜底匹配长数字前先剔除，避免手机号被误判为订单号
-
-
-
-
-
-
-
-
-
-
-# ---- 转人工判定 ----
-
-
-
-
-# ---- 政策咨询（不触发转人工） ----
-
-
-
-
-
-
-# 档案字段 key 白名单：中英文、数字、下划线及全/半角括号（兼容报告字段「医美经历(近3月)」），
-# 最长 20 字符（防注入伪造 system 指令）
-# 完整闭合的档案标记（兼容全角【档案：…】）
-# 行尾/文末残留的未闭合档案标记片段（如被 max_tokens 截断的 "[档案: 肤质=干性"）。
-# 只匹配以档案标记开头、无闭合括号、直到行尾的片段（字符类排除换行，不会跨行误删正常文本）
-
-
-# ---- 阶段目标管理 ----
-# 阶段字段由模型通过 [档案: ...] 标签写入，代码层做两道把关：日期格式校验（非法剔除）+
-# 随访时间/阶段开始按阶段自动重算（见 _apply_stage_dates，模型手算日期不可靠）；
-# 阶段名不做词表白名单（阶段名随客户诉求变化，写死会僵化）；晋级/留级/回退裁决归模型 prompt 规则。
-
-# 复评触达标记 kv：key 含随访日期（review-due:{kfid}:{euid}:{随访时间}），
-# 每个随访周期只注入一次复评指令——客户「没执行/不想谈」时模型不写新随访时间，
-# 不去重会导致之后每条消息都被强制复评裁决，与 prompt「督促一次不再追问」冲突。
-# 标记在回复成功发出后才写入（见 _process_one），AI/发送失败不占用，下个周期仍可复评。
-
-
-
-
-
-
-# 阶段 N → 复评间隔天数（与 prompt 三段式节奏一致：打底 2 周 / 进阶 4 周 / 巩固 90 天）
-
-
-
-
-
-
-
-
-# 企微客服 send_msg 文本上限 2048 字节（UTF-8 中文 3 字节≈680 字）；
-# 预留 buffer 避免临界抖动，超过则按行边界拆分多条发送
+    return keyfmt.orderflow(open_kfid, external_userid)

@@ -1,8 +1,9 @@
 """面向用户的固定文案（文案术语表的代码侧落地）
 
-所有硬编码在流程里的用户可见文案集中在此模块，与 docs/copy-style-guide.md
+KF 主流程的硬编码用户可见文案集中在此模块，与 docs/copy-style-guide.md
 的口径保持一致：敬语统一「您」、全角标点、拒绝/致歉类话术不带「哦~」
-（「哦~」仅用于确认、引导等轻量场景）。改动文案只动这里。
+（「哦~」仅用于确认、引导等轻量场景）。测肤报告动态欢迎语在
+advisor_report.build_welcome_text 中组装，但静态片段仍应尽量复用本模块。
 """
 
 
@@ -53,8 +54,6 @@ def transfer_off_hours_text(start_hour: int = 10, end_hour: int = 20) -> str:
     )
 
 
-# 兼容旧引用；运行时以 transfer_off_hours_text() 为准
-TRANSFER_OFF_HOURS = transfer_off_hours_text()
 TRANSFER_UNAVAILABLE = "人工客服暂时不可用，请稍后再试。"
 TRANSFER_IN_PROGRESS = "正在为您转接人工顾问，请稍候..."
 

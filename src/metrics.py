@@ -38,6 +38,7 @@ KF_QUEUE_ENQUEUED = "kf_queue_enqueued"      # KF 任务入队数
 KF_QUEUE_PROCESSED = "kf_queue_processed"    # KF 任务成功处理数
 KF_QUEUE_RETRIED = "kf_queue_retried"        # KF 任务失败后重新入队数
 KF_QUEUE_DEAD = "kf_queue_dead"              # KF 任务进入死信数
+KF_SEND_PARTIAL = "kf_send_partial"          # 长回复后续分片发送失败（首片已送达，不整条重试）
 REVIEW_TRIGGERED = "review_triggered"        # 阶段复评指令触达用户数（每随访周期一次）
 # 阶段状态机流转计数（复评裁决结果的可观测性，防止「模型当裁判」黑盒）
 STAGE_STARTED = "stage_started"              # 首次进入阶段（新方案）

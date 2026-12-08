@@ -35,8 +35,3 @@ class EventMessage(Message):
     msg_type: str = "event"
     event: str = ""
     event_key: str = ""
-
-
-EVENT_ENTER_AGENT = "enter_agent"
-EVENT_SUBSCRIBE = "subscribe"
-EVENT_CLICK = "click"

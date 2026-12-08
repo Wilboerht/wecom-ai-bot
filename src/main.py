@@ -31,6 +31,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def _key_matches(provided: str, expected: str) -> bool:
+    """Constant-time 内部 key 比较；未配置 expected 时一律拒绝。"""
+    if not expected:
+        return False
+    return hmac.compare_digest(
+        provided.encode("utf-8", "ignore"), expected.encode()
+    )
+
 # 可靠队列：Redis list + processing list；无 Redis 时退化为进程内队列
 kf_queue = ReliableQueue(
     # 动态解析，保证测试/运行期替换 store._get_redis 后仍然生效
@@ -39,26 +48,30 @@ kf_queue = ReliableQueue(
 )
 
 
-def _kf_consent_retry_loop() -> None:
-    from .kf_consent import flush_outbox
+_memory_cleanup_stop = threading.Event()
 
-    while True:
+
+def _memory_cleanup_loop() -> None:
+    while not _memory_cleanup_stop.wait(300):
         try:
-            sent = flush_outbox()
-            if sent:
-                logger.info("KF consent outbox flushed: %s", sent)
-        except Exception as exc:
-            logger.warning("KF consent outbox retry failed: %s", type(exc).__name__)
-        time.sleep(60)
+            store.cleanup_memory()
+        except Exception:
+            logger.exception("内存过期数据清理失败")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    from . import kf_consent
+
     kf_queue.start()
-    threading.Thread(target=_kf_consent_retry_loop, daemon=True).start()
+    kf_consent.start_worker()
+    _memory_cleanup_stop.clear()
+    threading.Thread(target=_memory_cleanup_loop, name="memory-cleanup", daemon=True).start()
     try:
         yield
     finally:
+        _memory_cleanup_stop.set()
+        kf_consent.stop_worker()
         kf_queue.stop()
 
 
@@ -76,8 +89,18 @@ if not config.REDIS_URL:
 if config.NON_KF_AUTO_REPLY_ENABLED:
     logger.warning(
         "NON_KF_AUTO_REPLY_ENABLED=1：公众号/企微应用普通消息已开启 AI 自动回复；"
-        "该路径尚未接入隐私声明、限流和被动回复长度保护，请确认已自行补齐"
+        "该路径已接入隐私声明/限流/被动回复截断，请确认文案与政策一致"
     )
+
+if not config.INTERNAL_API_KEY:
+    logger.warning("INTERNAL_API_KEY 未配置：/api/kf-link 与测肤报告联动将不可用")
+if not config.PII_INTERNAL_API_KEY:
+    logger.warning("PII_INTERNAL_API_KEY 未配置：/api/pii/* 导出/删除接口将返回 401")
+if not (config.KF_MAIN_INTERNAL_KEY and config.KF_MAIN_INTERNAL_SECRET):
+    logger.warning("KF_MAIN_INTERNAL_KEY/SECRET 未配置：同意事件与身份映射不会发送到主站")
+for _kfid, _account in getattr(config, "_accounts", {}).items():
+    if _account.get("advisor_report") and not (config.INTERNAL_API_KEY and config.ADVISOR_REPORT_API_URL):
+        logger.warning("账号 %s 开启 advisor_report，但缺少 INTERNAL_API_KEY/ADVISOR_REPORT_API_URL", _kfid)
 
 
 # code 写入日志前清洗：URL 解码后可含换行/控制字符，防止伪造日志行
@@ -139,18 +162,29 @@ async def catch_errors(request: Request, call_next):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    storage = store.redis_state()
+    return {
+        "status": "ok",
+        "storage": storage,
+        "degraded": storage == "degraded",
+        "queue_pending": kf_queue.depth(),
+        "queue_dead": kf_queue.dead_depth(),
+    }
 
 
 @app.get("/metrics")
 async def metrics_endpoint(x_internal_key: str = Header("", alias="x-internal-key")):
     """业务指标（接待量/AI失败率/转人工率/限流命中/orderflow转化等），x-internal-key 鉴权"""
     # 同 /api/kf-link：encode 防非 ASCII key 抛 TypeError
-    if not config.INTERNAL_API_KEY or not hmac.compare_digest(
-        x_internal_key.encode("utf-8", "ignore"), config.INTERNAL_API_KEY.encode()
-    ):
+    if not _key_matches(x_internal_key, config.INTERNAL_API_KEY):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return metrics.summary()
+    data = metrics.summary()
+    data["storage"] = store.redis_state()
+    data["queue"] = {
+        "pending": kf_queue.depth(),
+        "dead": kf_queue.dead_depth(),
+    }
+    return data
 
 
 # 定期把指标汇总打一行日志（METRICS_LOG_INTERVAL 秒，0 关闭）；不必翻日志即可看趋势
@@ -187,22 +221,18 @@ def _get_advisor_link(open_kfid: str, scene: str) -> str:
 
 @app.get("/api/kf-link")
 def advisor_kf_link(
-    session_id: str = Query("", alias="session_id"),
     x_session_id: str = Header("", alias="x-session-id"),
     x_internal_key: str = Header("", alias="x-internal-key"),
 ):
     """生成带 scene_param 的护肤顾问客服链接（x-internal-key 校验，仅供服务端间调用）
 
-    推荐通过 x-session-id 请求头传 sessionId，避免 sessionId 进入 Nginx/Cloudflare 访问日志；
-    为兼容现有 Skin-Advisor，仍接受 session_id query 参数。
+    sessionId 必须通过 x-session-id 请求头传递，避免进入 Nginx/Cloudflare 访问日志。
     """
     # encode 为 bytes 再比较：非 ASCII 的 key 直接 compare_digest(str) 会抛 TypeError 被中间件吞成空 200
-    if not config.INTERNAL_API_KEY or not hmac.compare_digest(
-        x_internal_key.encode("utf-8", "ignore"), config.INTERNAL_API_KEY.encode()
-    ):
+    if not _key_matches(x_internal_key, config.INTERNAL_API_KEY):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    session_id = (x_session_id or session_id).strip()
+    session_id = x_session_id.strip()
     if not re.fullmatch(r"[0-9A-Za-z\-]{8,128}", session_id):
         return JSONResponse({"error": "invalid session_id"}, status_code=400)
 
@@ -228,31 +258,45 @@ _PII_ID_RE = re.compile(r"[0-9A-Za-z_\-]{1,128}")
 def _pii_check(open_kfid: str, external_userid: str, x_internal_key: str):
     """PII 管理端点公共校验：鉴权 + 参数白名单。通过返回 None，否则返回错误响应"""
     # 同 /api/kf-link：encode 防非 ASCII key 抛 TypeError
-    if not config.INTERNAL_API_KEY or not hmac.compare_digest(
-        x_internal_key.encode("utf-8", "ignore"), config.INTERNAL_API_KEY.encode()
-    ):
+    if not _key_matches(x_internal_key, config.PII_INTERNAL_API_KEY):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not _PII_ID_RE.fullmatch(open_kfid) or not _PII_ID_RE.fullmatch(external_userid):
         return JSONResponse({"error": "invalid open_kfid or external_userid"}, status_code=400)
     return None
 
 
+def _purge_user_consent_outbox(open_kfid: str, external_userid: str, deleted: list[str]):
+    """??????????? outbox????? 503?????? return?"""
+    try:
+        from .kf_consent import purge_outbox_for_user
+
+        removed = purge_outbox_for_user(open_kfid, external_userid)
+        if removed:
+            deleted.append(f"consent-outbox:{removed}")
+    except Exception as e:
+        logger.error("PII consent outbox purge failed: open_kfid=%s err=%s", open_kfid, e)
+        return JSONResponse({"error": "delete failed"}, status_code=503)
+    return None
+
+
 @app.get("/api/pii/export")
 def pii_export(
-    open_kfid: str = Query(""),
-    external_userid: str = Query(""),
     x_open_kfid: str = Header("", alias="x-open-kfid"),
     x_external_userid: str = Header("", alias="x-external-userid"),
     x_internal_key: str = Header("", alias="x-internal-key"),
 ):
-    """导出用户全部数据（查阅权）；推荐用 x-open-kfid / x-external-userid 请求头避免 query 进访问日志"""
-    open_kfid = (x_open_kfid or open_kfid).strip()
-    external_userid = (x_external_userid or external_userid).strip()
+    """导出用户全部数据（查阅权）；标识必须通过请求头传递。"""
+    open_kfid = x_open_kfid.strip()
+    external_userid = x_external_userid.strip()
     err = _pii_check(open_kfid, external_userid, x_internal_key)
     if err:
         return err
     try:
         data = store.export_user_data(open_kfid, external_userid)
+    except RuntimeError as e:
+        logger.error("PII 导出失败: open_kfid=%s err=%s", open_kfid, e)
+        status = 503 if str(e) == "redis_unavailable" else 500
+        return JSONResponse({"error": "export failed"}, status_code=status)
     except Exception as e:
         logger.error("PII 导出失败: open_kfid=%s err=%s", open_kfid, e)
         return JSONResponse({"error": "export failed"}, status_code=500)
@@ -270,34 +314,30 @@ def pii_export(
 
 @app.post("/api/pii/delete")
 def pii_delete(
-    open_kfid: str = Query(""),
-    external_userid: str = Query(""),
     x_open_kfid: str = Header("", alias="x-open-kfid"),
     x_external_userid: str = Header("", alias="x-external-userid"),
     x_internal_key: str = Header("", alias="x-internal-key"),
 ):
     """删除用户全部数据（删除权，破坏性操作仅 POST，不用 GET）"""
-    open_kfid = (x_open_kfid or open_kfid).strip()
-    external_userid = (x_external_userid or external_userid).strip()
+    open_kfid = x_open_kfid.strip()
+    external_userid = x_external_userid.strip()
     err = _pii_check(open_kfid, external_userid, x_internal_key)
     if err:
         return err
     try:
         deleted = store.delete_user_data(open_kfid, external_userid)
+    except RuntimeError as e:
+        logger.error("PII 删除失败: open_kfid=%s err=%s", open_kfid, e)
+        status = 503 if str(e) == "redis_unavailable" else 500
+        return JSONResponse({"error": "delete failed"}, status_code=status)
     except Exception as e:
         logger.error("PII 删除失败: open_kfid=%s err=%s", open_kfid, e)
         return JSONResponse({"error": "delete failed"}, status_code=500)
     categories = [k.split(":")[0] for k in deleted]
-    logger.info("PII ɾ��: open_kfid=%s euid=%s ɾ�����=%s", open_kfid, mask_id(external_userid), categories)
-    try:
-        from .kf_consent import purge_outbox_for_user
-
-        removed_outbox = purge_outbox_for_user(open_kfid, external_userid)
-        if removed_outbox:
-            deleted.append(f"consent-outbox:{removed_outbox}")
-    except Exception as e:
-        logger.error("PII consent outbox purge failed: open_kfid=%s err=%s", open_kfid, e)
-        return JSONResponse({"error": "delete failed"}, status_code=503)
+    logger.info("PII 删除: open_kfid=%s euid=%s 删除类别=%s", open_kfid, mask_id(external_userid), categories)
+    err = _purge_user_consent_outbox(open_kfid, external_userid, deleted)
+    if err:
+        return err
     return {"deleted": deleted}
 
 
@@ -323,6 +363,10 @@ async def internal_pii_delete(request: Request):
 
     try:
         deleted = store.delete_user_data(open_kfid, external_userid)
+    except RuntimeError as e:
+        logger.error("KF internal PII delete failed: open_kfid=%s err=%s", open_kfid, e)
+        status = 503 if str(e) == "redis_unavailable" else 500
+        return JSONResponse({"error": "delete failed"}, status_code=status)
     except Exception as e:
         logger.error("KF internal PII delete failed: open_kfid=%s err=%s", open_kfid, e)
         return JSONResponse({"error": "delete failed"}, status_code=500)
@@ -332,15 +376,9 @@ async def internal_pii_delete(request: Request):
         mask_id(external_userid),
         len(deleted),
     )
-    try:
-        from .kf_consent import purge_outbox_for_user
-
-        removed_outbox = purge_outbox_for_user(open_kfid, external_userid)
-        if removed_outbox:
-            deleted.append(f"consent-outbox:{removed_outbox}")
-    except Exception as e:
-        logger.error("PII consent outbox purge failed: open_kfid=%s err=%s", open_kfid, e)
-        return JSONResponse({"error": "delete failed"}, status_code=503)
+    err = _purge_user_consent_outbox(open_kfid, external_userid, deleted)
+    if err:
+        return err
     return {"deleted": deleted}
 
 

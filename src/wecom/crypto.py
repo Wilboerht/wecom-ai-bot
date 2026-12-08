@@ -82,6 +82,13 @@ class WXBizMsgCrypt:
     def _generate_timestamp(self) -> str:
         return str(int(time.time()))
 
+    def _timestamp_fresh(self, timestamp: str) -> bool:
+        try:
+            value = int(timestamp)
+        except (TypeError, ValueError):
+            return False
+        return abs(time.time() - value) <= 300
+
     def verify_url(
         self, msg_signature: str, timestamp: str, nonce: str, echostr: str
     ) -> bytes:
@@ -97,6 +104,9 @@ class WXBizMsgCrypt:
             SignatureError: 签名验证失败
             DecryptError: 解密失败
         """
+        if not self._timestamp_fresh(timestamp):
+            logger.warning("回调时间戳过期: timestamp=%s", sanitize_log_value(timestamp, 32))
+            raise SignatureError("时间戳过期")
         computed = self._compute_signature(timestamp, nonce, echostr)
         if not hmac.compare_digest(computed, msg_signature):
             logger.warning(
@@ -145,6 +155,9 @@ class WXBizMsgCrypt:
             SignatureError: 签名验证失败
             DecryptError: 解密失败或 CorpID 不匹配
         """
+        if not self._timestamp_fresh(timestamp):
+            logger.warning("回调时间戳过期: timestamp=%s", sanitize_log_value(timestamp, 32))
+            raise SignatureError("时间戳过期")
         computed = self._compute_signature(timestamp, nonce, encrypt)
         if not hmac.compare_digest(computed, msg_signature):
             logger.warning(

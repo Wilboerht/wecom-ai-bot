@@ -55,6 +55,30 @@ class TestRedisQueue:
         assert client.llen(q._queue_key) == 0
         assert client.llen(q._processing_key) == 0
 
+class TestInvalidPayload:
+    def test_non_object_json_goes_to_dead_letter_without_crashing(self):
+        import fakeredis
+
+        client = fakeredis.FakeRedis(decode_responses=True)
+        q = ReliableQueue(lambda: client, lambda job: None, poll_timeout=1)
+        client.rpush(q._queue_key, "[]")
+
+        assert q.run_once() is False
+        assert client.llen(q._queue_key) == 0
+        assert client.llen(q._processing_key) == 0
+        assert client.llen(q._dead_key) == 1
+
+    def test_missing_required_fields_goes_to_dead_letter(self):
+        import fakeredis
+
+        client = fakeredis.FakeRedis(decode_responses=True)
+        q = ReliableQueue(lambda: client, lambda job: None, poll_timeout=1)
+        client.rpush(q._queue_key, '{"token": "t"}')
+
+        assert q.run_once() is False
+        assert client.llen(q._dead_key) == 1
+
+
 class TestRetryAndDeadLetter:
     def test_failure_retries_then_dead_letter_without_token(self):
         client = fakeredis.FakeRedis(decode_responses=True)

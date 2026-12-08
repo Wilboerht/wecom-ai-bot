@@ -10,6 +10,16 @@ from src.ai import store
 from src.core import process_kf_messages, process_message
 from src.wecom.types import TextMessage, EventMessage
 
+
+def _accept_privacy(monkeypatch, value: bool = True) -> None:
+    monkeypatch.setattr("src.core.store.privacy_notice_accepted", lambda k, u: value)
+
+
+def _deliver_privacy_notice(monkeypatch, sent: list, euid: str = "u-privacy") -> None:
+    """首条普通消息走完欢迎语+隐私告知，为后续同意/拒绝用例准备送达标记。"""
+    _patch_sync(monkeypatch, [_text_msg(f"m-prepare-{euid}", euid=euid)])
+    process_kf_messages("t-prepare", KFID)
+
 KFID = "wkBpRSVwAA_pArJA-t5WEOLTlS1PB1FQ"
 
 
@@ -234,6 +244,9 @@ class TestPrivacyNotice:
             lambda k, u, action, version: events.append((u, action)),
         )
 
+        # 先发送隐私告知（未送达前不记录同意/拒绝），再回复“不同意”
+        _patch_sync(monkeypatch, [_text_msg("m-prepare-decline", euid="u-decline")])
+        process_kf_messages("t-prepare-decline", KFID)
         _patch_sync(monkeypatch, [_text_msg("m-decline", content="不同意", euid="u-decline")])
         process_kf_messages("t-decline", KFID)
         assert declined == ["u-decline"]
@@ -269,8 +282,9 @@ class TestPrivacyNotice:
 class TestProcessMessage:
     @pytest.fixture(autouse=True)
     def _enable_non_kf(self, monkeypatch):
-        """这些用例验证旧的非 KF AI 路径，显式打开开关。"""
+        """这些用例验证非 KF AI 路径，显式打开开关并视为已同意隐私声明。"""
         monkeypatch.setattr(core.config, "NON_KF_AUTO_REPLY_ENABLED", True)
+        _accept_privacy(monkeypatch)
 
     def test_disabled_by_default_no_ai(self, monkeypatch):
         """默认关闭：非 KF 文本不调 AI、不写历史。"""
@@ -688,17 +702,64 @@ class TestNativeLengthSplit:
         assert "".join(parts) == content
 
     def test_split_failure_returns_false(self, monkeypatch):
-        """任一分片发送失败即返回 False，由调用方 msgid_release 回滚"""
+        """首片失败返回 False；后续分片失败记部分发送指标并视为成功，避免首片重复"""
+        from src import metrics
         from src.core import _do_send_kf
 
         n = {"i": 0}
 
         def fake_send(**kw):
             n["i"] += 1
-            return n["i"] == 1  # 第二条失败
+            return n["i"] == 1  # 第一条成功，第二条失败
 
         monkeypatch.setattr("src.wecom.wxkf.send_message", fake_send)
-        assert _do_send_kf(KFID, "u1", "长" * 3000, msgid="m-3") is False
+        before = metrics.snapshot().get(metrics.KF_SEND_PARTIAL, 0)
+        assert _do_send_kf(KFID, "u1", "长" * 3000, msgid="m-3") is True
+        assert metrics.snapshot().get(metrics.KF_SEND_PARTIAL, 0) - before == 1
+
+
+class TestUserConcurrency:
+    def test_different_users_processed_concurrently(self, monkeypatch):
+        import threading
+
+        sent = []
+        _patch_common(monkeypatch, sent, state=1)
+        monkeypatch.setattr(core.config, "KF_USER_CONCURRENCY", 2)
+        barrier = threading.Barrier(2, timeout=3)
+
+        def fake_chat(messages):
+            barrier.wait()
+            return "AI??"
+
+        monkeypatch.setattr("src.core.chat", fake_chat)
+        _patch_sync(monkeypatch, [
+            _text_msg("m-conc-a", euid="u-conc-a"),
+            _text_msg("m-conc-b", euid="u-conc-b"),
+        ])
+
+        process_kf_messages("t-conc", KFID)
+        assert sent.count("AI??") == 2
+
+
+class TestProcessMessagePrivacy:
+    def test_consent_before_notice_does_not_accept(self, monkeypatch):
+        monkeypatch.setattr(core.config, "NON_KF_AUTO_REPLY_ENABLED", True)
+        uid = "wx-u-privacy-gate"
+        scope = "wx:official"
+        from src import keys as keyfmt
+
+        notice_key = keyfmt.privacy_notice_sent(scope, uid)
+        try:
+            msg1 = TextMessage(from_user=uid, content="同意", msg_id="wxmsg-pg-1")
+            assert process_message(msg1) == core.PRIVACY_NOTICE_TEXT
+            assert store.kv_get(notice_key)
+
+            msg2 = TextMessage(from_user=uid, content="同意", msg_id="wxmsg-pg-2")
+            assert process_message(msg2) == core.PRIVACY_CONSENT_ACCEPTED_TEXT
+            assert store.privacy_notice_accepted(scope, uid) is True
+        finally:
+            store.kv_delete(notice_key)
+            store._inmem_privacy.pop(store._privacy_key(scope, uid), None)
 
 
 class TestMetricsInstrumentation:
@@ -810,6 +871,7 @@ class TestMetricsInstrumentation:
 
         before = metrics.snapshot()
         monkeypatch.setattr(core.config, "NON_KF_AUTO_REPLY_ENABLED", True)
+        _accept_privacy(monkeypatch)
         monkeypatch.setattr("src.core.chat", lambda messages, **kw: "你好！")
         msg = TextMessage(from_user="wx-u-mt", content="你好", msg_id="wxmsg-mt-1")
 
@@ -909,9 +971,12 @@ class TestPrivacyMemoryAndFailure:
         monkeypatch.setattr("src.wecom.wxkf.get_session_state", lambda *a, **k: 1)
         monkeypatch.setattr("src.core.chat", lambda messages: "AI回复")
         _patch_sync(monkeypatch, [_text_msg("m-privacy-fail", euid="u-privacy-fail")])
-        process_kf_messages("t1", KFID)
+        with pytest.raises(RuntimeError, match="kf_message_batch_failed"):
+            process_kf_messages("t1", KFID)
         assert accepted == []
         assert "AI回复" not in sent
+        # 告知发送失败回滚 msgid，允许企微重推后重试
+        assert store.msgid_claim("m-privacy-fail") is True
 
 
 class TestCursorPagination:

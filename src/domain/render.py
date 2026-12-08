@@ -2,6 +2,7 @@
 import logging
 import re
 
+from .. import metrics
 from ..config import config
 from ..log_utils import mask_id
 
@@ -88,5 +89,10 @@ def send_kf_text(open_kfid: str, to_user: str, content: str, msgid: str = "") ->
                 "send_msg 失败: open_kfid=%s to=%s 分片=%d/%d",
                 open_kfid, mask_id(to_user), i + 1, len(parts),
             )
+            if i > 0:
+                # 首片已送达：整条重试会让用户重复收到前半段。
+                # 记指标并视为部分成功，剩余内容下次用户消息可继续。
+                metrics.inc(metrics.KF_SEND_PARTIAL)
+                return True
             return False
     return True

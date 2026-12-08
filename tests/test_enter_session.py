@@ -193,3 +193,30 @@ class TestHumanSessionNotInterrupted:
 
         assert sent == []
         assert ended == []
+
+
+def test_pending_enter_session_replays_after_consent(monkeypatch):
+    from src import core
+    from src.ai import store
+
+    monkeypatch.setattr(store, "privacy_notice_accepted", lambda *_: False)
+    monkeypatch.setattr(core, "_do_send_kf", lambda *a, **k: True)
+    event = {**ENTER_SESSION_MSG["event"], "external_userid": "wm_pending_1"}
+    assert core._handle_enter_session_event(KFID_ADVISOR, event) is True
+
+    key = f"kf:pending-enter-session:{KFID_ADVISOR}:wm_pending_1"
+    assert store.kv_get(key)
+
+    replayed = []
+    import src.advisor_report as advisor_report
+
+    monkeypatch.setattr(
+        advisor_report,
+        "handle_enter_session",
+        lambda kfid, euid, evt: replayed.append(evt) or True,
+    )
+    monkeypatch.setattr(store, "privacy_notice_accepted", lambda *_: True)
+    core._replay_pending_enter_session(KFID_ADVISOR, "wm_pending_1")
+
+    assert replayed and replayed[0]["scene_param"] == event["scene_param"]
+    assert not store.kv_get(key)

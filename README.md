@@ -23,7 +23,9 @@ FastAPI 服务，承接企业微信客服（KF）消息，调用 DeepSeek 生成
 - `WECOM_CORP_ID` / `WECOM_SECRET` / `WECOM_TOKEN` / `WECOM_ENCODING_AES_KEY`
 - `DEEPSEEK_API_KEY` / `DEEPSEEK_MODEL`
 - `INTERNAL_API_KEY`（与 Skin-Advisor 测肤报告联动共用）
+- `PII_INTERNAL_API_KEY`（PII 导出/删除专用，必须与 `INTERNAL_API_KEY` 不同）
 - `REDIS_URL`（留空使用内存模式）
+- `KF_USER_CONCURRENCY`（同批 KF 消息用户级并发，默认 4）
 - `KF_ADVISOR_OPEN_KFID` / `KF_SCENE` / `KF_SEND_WELCOME`
 - `SERVICE_START_HOUR` / `SERVICE_END_HOUR`
 - `NON_KF_AUTO_REPLY_ENABLED`：默认 `0`。公众号/企微应用普通消息当前**不启用**客户文本 AI；
@@ -69,10 +71,15 @@ RUN_GOLDEN=1 python -m pytest tests/test_golden.py -q
 
 当前设计为 **PM2 instances=1**：去重/限流/会话/档案/隐私授权走存储端口，Redis 可用时持久化，
 无 Redis 时降级内存；用户级锁、短链缓存和 metrics 仍在进程内。
-KF 消息进入 `src/queue_service.py` 的可靠队列：Redis 可用时是 list + processing list，
+KF 消息进入 `src/queue_service.py` 的可靠队列：Redis 可用时是 list + processing list + 租约回收，
 启动时恢复未确认任务；无 Redis 时退化为进程内队列（重启丢任务）。
-扩容到多 worker 前需要把用户锁、短链缓存、metrics 和队列 consumer 协调改为 Redis/外部存储，
-否则会出现重复回复和状态不一致。
+KF 消息在单批内按用户分组并发处理（`KF_USER_CONCURRENCY`），同一用户严格串行；
+同意事件 outbox 由独立后台 worker 发送，不阻塞消息处理。
+Redis 运行期不可用时进入 degraded 模式：存储降级内存并告警（`/health` 的 `storage`/`degraded`、
+`/metrics` 的 `storage`），恢复后自动切回；降级窗口内写入的内存状态会在恢复后丢失，生产必须监控。
+PII 导出/删除在 Redis 故障时 fail-closed 返回 503，避免导出不完整数据。
+扩容到多 worker 前需要把用户锁、短链缓存、metrics、outbox worker 和队列 consumer 协调改为
+Redis/外部存储，否则会出现重复回复和状态不一致。
 
 ```bash
 cd /var/www/wecom-ai-bot
@@ -91,17 +98,18 @@ bash deploy/server-deploy.sh
 
 - 应用日志中的 external_userid/session_id 只保留前 8 位 + `***`，不记录档案值。
 - uvicorn access log 已关闭；Nginx 使用脱敏日志格式。
-- PII 接口推荐用请求头传参：
+- PII / 客服链接接口只接受请求头传参（不再接受 query，避免 Cloudflare/Nginx 记录）：
   - `x-open-kfid`
   - `x-external-userid`
   - `x-session-id`（`/api/kf-link`）
-- 旧 query 参数仍兼容，但 Cloudflare 可能记录 URL，建议外部调用方同步改为请求头。
-- Skin-Advisor 的 `/api/advisor/kf-link` 已改为使用 `x-session-id` 请求头调用本服务。
+  - `x-internal-key`（`INTERNAL_API_KEY` 或 `PII_INTERNAL_API_KEY`）
+- Skin-Advisor 的 `/api/advisor/kf-link` 使用 `x-session-id` 请求头调用本服务。
 - 详见 `docs/pii-management.md`。
 
 ## 内容维护
 
 - 改文案/提示词/知识库后运行 `python -m pytest tests/test_content_consistency.py -q`。
+- 该测试会校验知识库/prompt 中的官方 URL 不会被输出清洗误删，以及产品 FAQ 段名一致性。
 - 定期检查短链：
 
 ```bash
@@ -116,7 +124,8 @@ src/
   main.py          FastAPI 路由/中间件/lifespan
   core.py          消息编排与兼容 re-export
   queue_service.py KF 可靠队列（Redis + 内存降级）
-  config.py        环境变量与账号配置
+  config.py        环境变量与账号配置（支持 _templates 模板继承）
+  keys.py          用户级存储 key 单一来源（PII 导出/删除共用）
   copy.py          用户可见固定文案
   compliance.py    广告法禁语输出侧兜底
   links.py         短链

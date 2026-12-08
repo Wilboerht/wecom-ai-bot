@@ -184,3 +184,30 @@ class TestShortenText:
         monkeypatch.setattr("src.links._links", FAKE_DY)
         text = "https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id=3577875397465002136&origin_type=604"
         assert shorten_text(text) == text
+
+
+class TestStripUnknownUrls:
+    """strip_unknown=True 时只删除未知域名链接，官方域名必须保留。"""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://advisor.nihplod.cn",
+            "https://ba.nihplod.cn",
+            "https://nihplod.cn/privacy",
+            "https://www.nihplod.cn/contact",
+            "https://smart.nihplod.cn",
+            "https://kf.nihplod.cn/l/jm-dy",
+        ],
+    )
+    def test_official_hosts_preserved(self, url):
+        text = f"链接 {url} 请访问"
+        assert shorten_text(text, strip_unknown=True) == text
+
+    def test_unknown_host_removed(self):
+        assert shorten_text("看 https://example.com/x 这里", strip_unknown=True) == "看  这里"
+
+    def test_known_product_link_still_shortened(self, monkeypatch):
+        monkeypatch.setattr("src.links._links", FAKE_LINKS)
+        text = f"购买 {FAKE_LINKS['bm-tm']}"
+        assert shorten_text(text, strip_unknown=True) == "购买 https://kf.nihplod.cn/l/bm-tm"

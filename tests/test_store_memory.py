@@ -49,6 +49,54 @@ class TestMemoryProfilePrivacyAgent:
             store._inmem_privacy.pop(legacy_key, None)
             store._inmem_privacy.pop(store._privacy_key(kfid, euid), None)
 
+    def test_cleanup_memory_removes_expired_privacy_and_agent(self, monkeypatch):
+        monkeypatch.setattr(store, "_get_redis", lambda: None)
+        monkeypatch.setattr(store, "_memory_mode_warned", True)
+        kfid, euid = "wkMem", "uMemExpire"
+        privacy_key = store._privacy_key(kfid, euid)
+        try:
+            store._inmem_privacy[privacy_key] = time.time() - 1
+            store._inmem_last_agent[euid] = ("agent01", time.time() - 1)
+            store.cleanup_memory()
+            assert privacy_key not in store._inmem_privacy
+            assert euid not in store._inmem_last_agent
+        finally:
+            store._inmem_privacy.pop(privacy_key, None)
+            store._inmem_last_agent.pop(euid, None)
+
+    def test_pii_export_and_delete_cover_notice_reminder_keys(self, monkeypatch):
+        """隐私告知/提醒去重键也必须进入 PII 导出与删除。"""
+        monkeypatch.setattr(store, "_get_redis", lambda: None)
+        monkeypatch.setattr(store, "_memory_mode_warned", True)
+        from src import keys as keyfmt
+
+        kfid, euid = "wkMem", "uMemNotice"
+        notice = keyfmt.privacy_notice_sent(kfid, euid)
+        reminder = keyfmt.privacy_reminder_sent(kfid, euid)
+        try:
+            store.kv_set(notice, "1", 600)
+            store.kv_set(reminder, "1", 600)
+            data = store.export_user_data(kfid, euid)
+            assert data["kv"][notice] == "1"
+            assert data["kv"][reminder] == "1"
+
+            deleted = store.delete_user_data(kfid, euid)
+            assert notice in deleted
+            assert reminder in deleted
+            assert store.kv_get(notice) == ""
+            assert store.kv_get(reminder) == ""
+        finally:
+            store._inmem_kv.pop(notice, None)
+            store._inmem_kv.pop(reminder, None)
+
+    def test_export_fails_closed_when_redis_down(self, monkeypatch):
+        monkeypatch.setattr(store, "_get_redis", lambda: None)
+        monkeypatch.setattr(store, "_redis_failed", True)
+        import pytest
+
+        with pytest.raises(RuntimeError, match="redis_unavailable"):
+            store.export_user_data("wkDown", "uDown")
+
     def test_last_agent_roundtrip(self, monkeypatch):
         monkeypatch.setattr(store, "_get_redis", lambda: None)
         monkeypatch.setattr(store, "_memory_mode_warned", True)

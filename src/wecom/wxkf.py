@@ -198,7 +198,8 @@ def send_message(
     Returns:
         是否发送成功（失败返回 False 并记 error 日志，不抛异常）
     """
-    assert msgtype == "text", f"send_message 仅支持 text 消息，当前: {msgtype}"
+    if msgtype != "text":
+        raise ValueError(f"send_message 仅支持 text 消息，当前: {msgtype}")
 
     payload = {
         "touser": to_user,

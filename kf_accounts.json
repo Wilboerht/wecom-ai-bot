@@ -1,155 +1,94 @@
 {
+  "_templates": {
+    "brand": {
+      "name": "品牌咨询",
+      "welcome": "您好，欢迎来到 NIHPLOD 旎柏，很高兴为您服务。请问有什么可以帮到您？如需人工客服，请回复「转人工」。",
+      "knowledge_file": "knowledge.txt",
+      "service_userid": [
+        "WangHongKun",
+        "CaoSiQi"
+      ],
+      "transfer_keywords": [
+        "转人工",
+        "人工客服",
+        "人工服务",
+        "找人工",
+        "真人",
+        "转接",
+        "有人吗",
+        "投诉",
+        "举报",
+        "维权",
+        "315",
+        "纠纷",
+        "差评",
+        "赔偿",
+        "假货",
+        "诈骗",
+        "工商",
+        "消费者",
+        "退款",
+        "退货",
+        "退换",
+        "换货",
+        "质量问题",
+        "过敏",
+        "烂脸",
+        "毁容",
+        "不良反应",
+        "破损",
+        "漏发",
+        "错发",
+        "发错",
+        "异味",
+        "变质",
+        "过期",
+        "开箱",
+        "坏了",
+        "用不了",
+        "发票",
+        "关税",
+        "海关"
+      ],
+      "system_prompt_file": "prompts/brand_cs.txt",
+      "order_flow": true,
+      "knowledge_split": true
+    },
+    "advisor": {
+      "name": "护肤顾问",
+      "advisor_report": true,
+      "welcome": "您好，我是 NIHPLOD 肌智派护肤顾问。我可以根据您的肌智派测肤报告定制护肤方案和产品搭配，并一路陪伴您的护肤之旅。",
+      "knowledge_file": "knowledge_skincare.txt",
+      "service_userid": [
+        "WangHongKun",
+        "CaoSiQi"
+      ],
+      "transfer_keywords": [
+        "转人工",
+        "人工客服",
+        "人工服务",
+        "找人工",
+        "真人",
+        "转接"
+      ],
+      "system_prompt_file": "prompts/skincare_advisor.txt",
+      "order_flow": false,
+      "session_ttl": 172800
+    }
+  },
   "_default": {
     "welcome": "您好，欢迎来到 NIHPLOD 旎柏，很高兴为您服务。请问有什么可以帮到您？如需人工客服，请回复「转人工」。"
   },
   "wkBpRSVwAA_pArJA-t5WEOLTlS1PB1FQ": {
-    "name": "品牌咨询",
-    "welcome": "您好，欢迎来到 NIHPLOD 旎柏，很高兴为您服务。请问有什么可以帮到您？如需人工客服，请回复「转人工」。",
-    "knowledge_file": "knowledge.txt",
-    "service_userid": [
-      "WangHongKun",
-      "CaoSiQi"
-    ],
-    "transfer_keywords": [
-      "转人工",
-      "人工客服",
-      "人工服务",
-      "找人工",
-      "真人",
-      "转接",
-      "有人吗",
-      "投诉",
-      "举报",
-      "维权",
-      "315",
-      "纠纷",
-      "差评",
-      "赔偿",
-      "假货",
-      "诈骗",
-      "工商",
-      "消费者",
-      "退款",
-      "退货",
-      "退换",
-      "换货",
-      "质量问题",
-      "过敏",
-      "烂脸",
-      "毁容",
-      "不良反应",
-      "破损",
-      "漏发",
-      "错发",
-      "发错",
-      "异味",
-      "变质",
-      "过期",
-      "开箱",
-      "坏了",
-      "用不了",
-      "发票",
-      "关税",
-      "海关"
-    ],
-    "system_prompt_file": "prompts/brand_cs.txt",
-    "order_flow": true,
-    "knowledge_split": true
+    "template": "brand"
   },
   "kfcb074403c752c0645": {
-    "name": "品牌咨询",
-    "welcome": "您好，欢迎来到 NIHPLOD 旎柏，很高兴为您服务。请问有什么可以帮到您？如需人工客服，请回复「转人工」。",
-    "knowledge_file": "knowledge.txt",
-    "service_userid": [
-      "WangHongKun",
-      "CaoSiQi"
-    ],
-    "transfer_keywords": [
-      "转人工",
-      "人工客服",
-      "人工服务",
-      "找人工",
-      "真人",
-      "转接",
-      "有人吗",
-      "投诉",
-      "举报",
-      "维权",
-      "315",
-      "纠纷",
-      "差评",
-      "赔偿",
-      "假货",
-      "诈骗",
-      "工商",
-      "消费者",
-      "退款",
-      "退货",
-      "退换",
-      "换货",
-      "质量问题",
-      "过敏",
-      "烂脸",
-      "毁容",
-      "不良反应",
-      "破损",
-      "漏发",
-      "错发",
-      "发错",
-      "异味",
-      "变质",
-      "过期",
-      "开箱",
-      "坏了",
-      "用不了",
-      "发票",
-      "关税",
-      "海关"
-    ],
-    "system_prompt_file": "prompts/brand_cs.txt",
-    "order_flow": true,
-    "knowledge_split": true
+    "template": "brand"
   },
   "wkBpRSVwAAeouflfh1MDy58qaCx7oKTA": {
-    "name": "护肤顾问",
-    "advisor_report": true,
-    "welcome": "您好，我是 NIHPLOD 肌智派护肤顾问。我可以根据您的肌智派测肤报告定制护肤方案和产品搭配，并一路陪伴您的护肤之旅。",
-    "knowledge_file": "knowledge_skincare.txt",
-    "service_userid": [
-      "WangHongKun",
-      "CaoSiQi"
-    ],
-    "transfer_keywords": [
-      "转人工",
-      "人工客服",
-      "人工服务",
-      "找人工",
-      "真人",
-      "转接"
-    ],
-    "system_prompt_file": "prompts/skincare_advisor.txt",
-    "order_flow": false,
-    "session_ttl": 172800
+    "template": "advisor"
   },
   "kfc7834894b7ee2b86a": {
-    "name": "护肤顾问",
-    "advisor_report": true,
-    "welcome": "您好，我是 NIHPLOD 肌智派护肤顾问。我可以根据您的肌智派测肤报告定制护肤方案和产品搭配，并一路陪伴您的护肤之旅。",
-    "knowledge_file": "knowledge_skincare.txt",
-    "service_userid": [
-      "WangHongKun",
-      "CaoSiQi"
-    ],
-    "transfer_keywords": [
-      "转人工",
-      "人工客服",
-      "人工服务",
-      "找人工",
-      "真人",
-      "转接"
-    ],
-    "system_prompt_file": "prompts/skincare_advisor.txt",
-    "order_flow": false,
-    "session_ttl": 172800
+    "template": "advisor"
   }
 }

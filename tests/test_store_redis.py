@@ -102,7 +102,7 @@ class TestRedisDownFallback:
 
     def test_msgid_claim_falls_back_to_memory(self, fake_redis, monkeypatch):
         def boom(*a, **kw):
-            raise redis.exceptions.RedisError("connection lost")
+            raise redis.exceptions.ConnectionError("connection lost")
 
         monkeypatch.setattr(fake_redis, "set", boom)
         assert store.msgid_claim("merr") is True   # 降级内存，首次认领成功
@@ -110,7 +110,7 @@ class TestRedisDownFallback:
 
     def test_kv_falls_back_to_memory(self, fake_redis, monkeypatch):
         def boom(*a, **kw):
-            raise redis.exceptions.RedisError("connection lost")
+            raise redis.exceptions.ConnectionError("connection lost")
 
         monkeypatch.setattr(fake_redis, "set", boom)
         monkeypatch.setattr(fake_redis, "get", boom)

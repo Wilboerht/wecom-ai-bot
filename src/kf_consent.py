@@ -1,13 +1,19 @@
 """KF → 主站同意事件/身份映射的 best-effort 客户端。
 
 主站内部接口使用 HMAC 签名；未配置 key/secret 时完全跳过，不影响 KF 主流程。
-失败事件写入本地 outbox，后续事件/定时任务会重试。
+事件先写入本地 outbox，由后台 worker 发送；失败保留，后续定时/唤醒重试。
+
+可靠性约定：
+- Redis 可用时 outbox 为 list + processing list，发送成功后 ACK，进程重启可恢复；
+- Redis 不可用时退化为进程内列表（重启会丢未发送事件）；
+- 未配置 KF_MAIN_INTERNAL_KEY/SECRET 时不写 outbox，避免 PII 无意义驻留。
 """
 import hashlib
 import hmac
 import json
 import logging
 import secrets
+import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -22,8 +28,20 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT = 3.0
 _OUTBOX_KEY = "kf-consent-outbox"
+_OUTBOX_PROCESSING_KEY = "kf-consent-outbox:processing"
 _OUTBOX_MAX = 1000
+_OUTBOX_TTL = 7 * 24 * 3600
 _inmem_outbox: list[str] = []
+_outbox_lock = threading.RLock()
+_flush_lock = threading.Lock()
+
+_worker_thread: threading.Thread | None = None
+_worker_wake = threading.Event()
+_worker_stop = threading.Event()
+
+
+def _configured() -> bool:
+    return bool(config.KF_MAIN_INTERNAL_KEY and config.KF_MAIN_INTERNAL_SECRET)
 
 
 def _headers(
@@ -76,7 +94,9 @@ def verify_main_request(headers: Mapping[str, str], path: str, body: bytes) -> b
     expected = hmac.new(
         secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
     ).hexdigest()
-    return hmac.compare_digest(signature, expected)
+    if not hmac.compare_digest(signature, expected):
+        return False
+    return store.kv_set_nx(f"kf:main-nonce:{nonce}", "1", 600)
 
 
 def _post(path: str, payload: dict[str, Any]) -> bool:
@@ -144,75 +164,137 @@ def get_legal_content_hash() -> str | None:
     return None
 
 
-def _enqueue(path: str, payload: dict[str, Any]) -> None:
+def _enqueue(path: str, payload: dict[str, Any]) -> bool:
+    if not _configured():
+        return False
     raw = json.dumps({"path": path, "payload": payload}, ensure_ascii=False, separators=(",", ":"))
     redis = store._get_redis()
     if redis:
         try:
             redis.rpush(_OUTBOX_KEY, raw)
             redis.ltrim(_OUTBOX_KEY, -_OUTBOX_MAX, -1)
-            return
+            redis.expire(_OUTBOX_KEY, _OUTBOX_TTL)
+            redis.expire(_OUTBOX_PROCESSING_KEY, _OUTBOX_TTL)
+            return True
         except Exception as exc:
             logger.warning("KF consent outbox Redis failed: %s", type(exc).__name__)
-    _inmem_outbox.append(raw)
-    del _inmem_outbox[:-_OUTBOX_MAX]
+    # Redis 故障或未配置：退化为内存 outbox（重启丢失，但不阻塞业务流程）
+    with _outbox_lock:
+        _inmem_outbox.append(raw)
+        del _inmem_outbox[:-_OUTBOX_MAX]
+    return True
+
+
+def _deliver_raw(raw: str) -> bool:
+    """发送一条 outbox 记录；格式损坏记录直接丢弃，避免永久卡住队列。"""
+    try:
+        item = json.loads(raw)
+        path = item["path"]
+        payload = item["payload"]
+        if not isinstance(path, str) or not isinstance(payload, dict):
+            raise ValueError("invalid outbox item")
+    except Exception:
+        logger.warning("KF consent outbox item corrupt, dropped")
+        return True
+
+    if path == "/api/internal/kf/consent-event" and not payload.get("contentHash"):
+        content_hash = get_legal_content_hash()
+        if content_hash:
+            payload = {**payload, "contentHash": content_hash}
+    return _post(path, payload)
+
+
+def _memory_snapshot() -> list[str]:
+    with _outbox_lock:
+        return list(_inmem_outbox)
+
+
+def _memory_remove(raw: str) -> None:
+    with _outbox_lock:
+        try:
+            _inmem_outbox.remove(raw)
+        except ValueError:
+            pass
+
+
+def recover_outbox() -> None:
+    """把 processing 中上次未 ACK 的事件放回 outbox。"""
+    redis = store._get_redis()
+    if not redis:
+        return
+    try:
+        moved = 0
+        while redis.rpoplpush(_OUTBOX_PROCESSING_KEY, _OUTBOX_KEY):
+            moved += 1
+        if moved:
+            logger.warning("KF consent outbox 恢复 %d 条未确认事件", moved)
+    except Exception as exc:
+        logger.warning("KF consent outbox recover failed: %s", type(exc).__name__)
 
 
 def flush_outbox(limit: int = 50) -> int:
     """重试 outbox；返回成功条数。失败项保留，等下一次重试。"""
+    if not _configured():
+        return 0
+    with _flush_lock:
+        sent = 0
+
+        # 先处理内存降级期间积压的事件；与 Redis 分开归属，避免删错队列
+        for raw in _memory_snapshot()[:limit]:
+            if not _deliver_raw(raw):
+                break
+            _memory_remove(raw)
+            sent += 1
+        if sent >= limit:
+            return sent
+
+        redis = store._get_redis()
+        if not redis:
+            return sent
+        remaining = limit - sent
+        for _ in range(remaining):
+            try:
+                raw = redis.rpoplpush(_OUTBOX_KEY, _OUTBOX_PROCESSING_KEY)
+            except Exception as exc:
+                logger.warning("KF consent outbox read failed: %s", type(exc).__name__)
+                break
+            if not raw:
+                break
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            if not _deliver_raw(raw):
+                # 失败项放回 outbox，保持顺序等待下一轮
+                try:
+                    redis.rpoplpush(_OUTBOX_PROCESSING_KEY, _OUTBOX_KEY)
+                except Exception as exc:
+                    logger.warning("KF consent outbox requeue failed: %s", type(exc).__name__)
+                break
+            try:
+                redis.lrem(_OUTBOX_PROCESSING_KEY, 1, raw)
+            except Exception as exc:
+                logger.warning("KF consent outbox ack failed: %s", type(exc).__name__)
+            sent += 1
+        return sent
+
+
+def _outbox_items() -> list[str]:
     items: list[str] = []
     redis = store._get_redis()
     if redis:
         try:
-            items = list(redis.lrange(_OUTBOX_KEY, 0, limit - 1))
-        except Exception as exc:
-            logger.warning("KF consent outbox read failed: %s", type(exc).__name__)
-    if not items:
-        items = _inmem_outbox[:limit]
-
-    sent = 0
-    for raw in items:
-        try:
-            item = json.loads(raw)
-            path = str(item["path"])
-            payload = item["payload"]
-            if not isinstance(payload, dict):
-                raise ValueError("payload")
-            ok = _post(path, payload)
-        except Exception:
-            ok = False
-        if not ok:
-            continue
-        sent += 1
-        if redis:
-            try:
-                redis.lrem(_OUTBOX_KEY, 0, raw)
-            except Exception:
-                pass
-        else:
-            try:
-                _inmem_outbox.remove(raw)
-            except ValueError:
-                pass
-    return sent
-
-
-def _outbox_items() -> tuple[list[str], bool]:
-    redis = store._get_redis()
-    if redis:
-        try:
-            return list(redis.lrange(_OUTBOX_KEY, 0, -1)), True
+            items.extend(redis.lrange(_OUTBOX_KEY, 0, -1))
+            items.extend(redis.lrange(_OUTBOX_PROCESSING_KEY, 0, -1))
         except Exception as exc:
             raise RuntimeError("redis_unavailable") from exc
-    if getattr(store, "_redis_failed", False):
+    elif getattr(store, "_redis_failed", False):
         raise RuntimeError("redis_unavailable")
-    return list(_inmem_outbox), False
+    items.extend(_memory_snapshot())
+    return items
 
 
 def export_outbox_for_user(open_kfid: str, external_userid: str) -> list[dict[str, Any]]:
-    items, _ = _outbox_items()
     result: list[dict[str, Any]] = []
-    for raw in items:
+    for raw in _outbox_items():
         try:
             item = json.loads(raw)
             payload = item.get("payload")
@@ -229,13 +311,11 @@ def export_outbox_for_user(open_kfid: str, external_userid: str) -> list[dict[st
 
 
 def purge_outbox_for_user(open_kfid: str, external_userid: str) -> int:
-    items, redis_backed = _outbox_items()
+    items = _outbox_items()
     removed = 0
-    redis = None
-    if redis_backed:
-        redis = store._get_redis()
-        if not redis:
-            raise RuntimeError("redis_unavailable")
+    redis = store._get_redis()
+    if getattr(store, "_redis_failed", False) and redis is None:
+        raise RuntimeError("redis_unavailable")
     for raw in items:
         try:
             payload = json.loads(raw).get("payload")
@@ -251,29 +331,30 @@ def purge_outbox_for_user(open_kfid: str, external_userid: str) -> int:
         if redis:
             try:
                 redis.lrem(_OUTBOX_KEY, 0, raw)
+                redis.lrem(_OUTBOX_PROCESSING_KEY, 0, raw)
             except Exception as exc:
                 raise RuntimeError("redis_unavailable") from exc
-        else:
-            try:
-                _inmem_outbox.remove(raw)
-            except ValueError:
-                pass
+        _memory_remove(raw)
         removed += 1
     return removed
 
 
 def link_identity(open_kfid: str, external_userid: str, user_id: str) -> None:
+    if not _configured():
+        return
     payload = {
         "openKfid": open_kfid,
         "externalUserId": external_userid,
         "userId": user_id,
         "source": "advisor_report",
     }
-    if not _post("/api/internal/kf/identity-link", payload):
-        _enqueue("/api/internal/kf/identity-link", payload)
+    if _enqueue("/api/internal/kf/identity-link", payload):
+        _worker_wake.set()
 
 
 def record_event(open_kfid: str, external_userid: str, action: str, version: str) -> None:
+    if not _configured():
+        return
     payload = {
         "openKfid": open_kfid,
         "externalUserId": external_userid,
@@ -281,10 +362,43 @@ def record_event(open_kfid: str, external_userid: str, action: str, version: str
         "version": version,
         "occurredAt": datetime.now(timezone.utc).isoformat(),
     }
-    content_hash = get_legal_content_hash()
-    if content_hash:
-        payload["contentHash"] = content_hash
-    if not _post("/api/internal/kf/consent-event", payload):
-        _enqueue("/api/internal/kf/consent-event", payload)
-    else:
-        flush_outbox(limit=10)
+    if _enqueue("/api/internal/kf/consent-event", payload):
+        _worker_wake.set()
+
+
+def _worker_loop() -> None:
+    while not _worker_stop.is_set():
+        try:
+            sent = flush_outbox()
+        except Exception as exc:
+            logger.warning("KF consent outbox worker failed: %s", type(exc).__name__)
+            sent = 0
+        if sent:
+            continue
+        _worker_wake.wait(_OUTBOX_RETRY_INTERVAL)
+        _worker_wake.clear()
+
+
+_OUTBOX_RETRY_INTERVAL = 60
+
+
+def start_worker() -> None:
+    """启动后台 outbox worker（幂等）。"""
+    global _worker_thread
+    if _worker_thread and _worker_thread.is_alive():
+        return
+    recover_outbox()
+    _worker_stop.clear()
+    _worker_thread = threading.Thread(
+        target=_worker_loop, name="kf-consent-outbox", daemon=True
+    )
+    _worker_thread.start()
+    logger.info("KF consent outbox worker 已启动")
+
+
+def stop_worker(timeout: float = 3.0) -> None:
+    _worker_stop.set()
+    _worker_wake.set()
+    thread = _worker_thread
+    if thread:
+        thread.join(timeout=timeout)

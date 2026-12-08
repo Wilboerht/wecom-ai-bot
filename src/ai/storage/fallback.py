@@ -4,6 +4,14 @@ import logging
 from .memory import MemoryStorage
 from .redis import RedisStorage
 
+try:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    _FALLBACK_ERRORS = (RedisConnectionError, RedisTimeoutError)
+except ImportError:  # pragma: no cover - redis is optional in memory tests
+    _FALLBACK_ERRORS = ()
+
 logger = logging.getLogger(__name__)
 
 
@@ -19,9 +27,18 @@ class FallbackStorage:
         self.agents = _FallbackAgents(self)
         self.dedup = _FallbackDedup(self)
         self.ratelimit = _FallbackRateLimit(self)
+        self._adapter_client = None
+        self._adapter = None
 
     def _redis(self):
         return self._redis_getter()
+
+    def _adapter_for(self, client):
+        # RedisStorage 只是无状态适配器包装，按 client 缓存，避免每次调用重新构造
+        if self._adapter_client is not client:
+            self._adapter = RedisStorage(client)
+            self._adapter_client = client
+        return self._adapter
 
     @staticmethod
     def _resolve(target, dotted: str):
@@ -33,9 +50,12 @@ class FallbackStorage:
         r = self._redis()
         if r:
             try:
-                return self._resolve(RedisStorage(r), redis_attr)(*args, **kwargs)
-            except Exception as e:
+                return self._resolve(self._adapter_for(r), redis_attr)(*args, **kwargs)
+            except _FALLBACK_ERRORS as e:
                 self._on_down(e)
+            except Exception:
+                logger.exception("Redis 非连接类异常，拒绝静默降级")
+                raise
         return self._resolve(self._memory, memory_attr)(*args, **kwargs)
 
 

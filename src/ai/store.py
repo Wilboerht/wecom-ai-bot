@@ -6,7 +6,9 @@ Redis 运行期故障时自动降级内存模式，并每 60 秒尝试重连恢�
 """
 import logging
 import os
+import threading
 import time
+from .. import keys as keyfmt
 from ..config import config
 from .storage import FallbackStorage, MemoryStorage
 
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 _redis = None
 _redis_retry_at = 0.0  # Redis 故障后下次尝试重连的时间点
 _redis_failed = False
+_redis_lock = threading.Lock()
 REDIS_RETRY_INTERVAL = 60  # 故障后每 60 秒尝试重连一次
 
 
@@ -30,10 +33,23 @@ def _sanitize_redis_url(url: str) -> str:
         return "<redacted>"
 
 
+def _is_redis_connection_error(e: Exception) -> bool:
+    try:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        return isinstance(e, (RedisConnectionError, RedisTimeoutError))
+    except ImportError:
+        return False
+
+
 def _redis_down(e: Exception) -> None:
-    """Redis 运行期故障：记 error 并降级内存模式，60 秒后自动重试"""
+    """仅连接类故障才全局降级；数据/编程错误必须暴露，避免 split-brain。"""
     global _redis, _redis_retry_at, _redis_failed
-    logger.error("Redis 操作失败，降级到内存模式: %s", e)
+    if not _is_redis_connection_error(e):
+        logger.error("Redis 非连接类错误，不切换内存模式: %s", e)
+        return
+    logger.error("Redis 连接失败，降级到内存模式: %s", e)
     _redis = False
     _redis_failed = True
     _redis_retry_at = time.time() + REDIS_RETRY_INTERVAL
@@ -48,34 +64,51 @@ def _get_redis():
         # 故障冷却期：每 60 秒尝试一次重连，恢复后自动切回 Redis
         if time.time() < _redis_retry_at:
             return None
-        _redis = None
 
     url = getattr(config, "REDIS_URL", "") or ""
     if not url:
         _redis_failed = False
         return None
 
-    try:
-        import redis
-        client = redis.Redis.from_url(url, socket_connect_timeout=3, socket_timeout=3, decode_responses=True)
-        client.ping()
-        _redis = client
-        _redis_failed = False
-        logger.info("Redis 连接成功: %s", _sanitize_redis_url(url))
-        return _redis
-    except Exception as e:
-        logger.warning("Redis 连接失败，使用内存模式: %s", e)
-        _redis = False
-        _redis_failed = True
-        _redis_retry_at = time.time() + REDIS_RETRY_INTERVAL
-        return None
+    # 并发请求同时触发重连时只建一个连接，避免连接池泄漏
+    with _redis_lock:
+        if _redis:
+            return _redis
+        if _redis is False and time.time() < _redis_retry_at:
+            return None
+        try:
+            import redis
+            client = redis.Redis.from_url(
+                url, socket_connect_timeout=3, socket_timeout=3, decode_responses=True
+            )
+            client.ping()
+            _redis = client
+            _redis_failed = False
+            logger.info("Redis 连接成功: %s", _sanitize_redis_url(url))
+            return _redis
+        except Exception as e:
+            logger.warning("Redis 连接失败，使用内存模式: %s", e)
+            _redis = False
+            _redis_failed = True
+            _redis_retry_at = time.time() + REDIS_RETRY_INTERVAL
+            return None
+
+
+def redis_state() -> str:
+    """存储状态：redis / memory / degraded（配置了 Redis 但当前不可用）"""
+    r = _get_redis()
+    if r:
+        return "redis"
+    if getattr(config, "REDIS_URL", ""):
+        return "degraded"
+    return "memory"
 
 
 # ---- 会话存储 ----
 _inmem_sessions: dict[str, list[dict]] = {}
 _inmem_session_ttl: dict[str, float] = {}
 
-SESSION_PREFIX = "sess:"
+SESSION_PREFIX = keyfmt.SESSION_PREFIX
 
 
 def session_get(user_id: str) -> list[dict]:
@@ -92,14 +125,9 @@ def session_add(user_id: str, role: str, content: str, max_msgs: int = 20, ttl: 
     _storage.sessions.add(user_id, role, content, max_msgs, ttl)
 
 
-def _cleanup_sessions():
-    """清理过期内存会话（兼容旧调用方）。"""
-    _storage.sessions.cleanup()
-
-
 # ---- 消息去重（原子 claim/release 语义） ----
 _inmem_msgids: dict[str, float] = {}  # msgid -> 过期时间戳
-MSGID_PREFIX = "kf:msgid:"
+MSGID_PREFIX = keyfmt.MSGID_PREFIX
 MSGID_TTL = 1800  # 30分钟
 
 
@@ -128,11 +156,6 @@ def take_released_msgids() -> set[str]:
     return released
 
 
-def _cleanup_msgids():
-    """兼容旧调用方；内存实现由存储适配器惰性清理。"""
-    return
-
-
 def msgid_is_duplicate(msg_id: str, open_kfid: str) -> bool:
     """[兼容旧接口] 检查消息是否已处理，未处理则标记。
     新代码应使用 msgid_claim/msgid_release（处理失败可回滚）。"""
@@ -141,7 +164,7 @@ def msgid_is_duplicate(msg_id: str, open_kfid: str) -> bool:
 
 # ---- 速率限制 ----
 _inmem_ratelimit: dict[str, list[float]] = {}
-RATELIMIT_PREFIX = "rl:"
+RATELIMIT_PREFIX = keyfmt.RATE_LIMIT_PREFIX
 
 
 def ratelimit_check(user_id: str, send_time: int = 0, max_per_window: int = 30, window_secs: int = 60) -> bool:
@@ -151,10 +174,12 @@ def ratelimit_check(user_id: str, send_time: int = 0, max_per_window: int = 30, 
 
 # ---- 轮流分配计数器 ----
 _RR_PREFIX = "rr:"
+_rr_memory: dict[str, int] = {}
+_rr_lock = threading.Lock()
 
 
 def transfer_next_index(open_kfid: str, total: int) -> int:
-    """获取下次转接应该分配给第几个人（轮轮流），Redis原子递增"""
+    """获取下次转接应该分配给第几个人（轮转），Redis 原子递增"""
     if total <= 1:
         return 0
     r = _get_redis()
@@ -166,9 +191,11 @@ def transfer_next_index(open_kfid: str, total: int) -> int:
             return idx
         except Exception as e:
             _redis_down(e)
-    # 内存回退：简单轮转
-    import random
-    return random.randrange(total)
+    # 内存回退：进程内轮转，语义与 Redis 一致
+    with _rr_lock:
+        idx = _rr_memory.get(open_kfid, 0) % total
+        _rr_memory[open_kfid] = idx + 1
+        return idx
 
 
 # ---- 接待工作量均衡（最少接待优先） ----
@@ -217,17 +244,6 @@ def _get_agent_load(r, open_kfid: str, agent: str) -> int:
         return 0
 
 
-def transfer_complete(open_kfid: str, agent: str) -> None:
-    """接待完成，减少该接待人员的负载计数。
-    注意：当前无调用方（保留待用）；负载计数键靠 transfer_pick_agent 里的 TTL 自然过期"""
-    r = _get_redis()
-    if r:
-        try:
-            r.decr(f"{_LOAD_PREFIX}{open_kfid}:{agent}")
-        except Exception as e:
-            _redis_down(e)
-
-
 # ---- 用户→接待人绑定（优先上次服务过的同事） ----
 _AGENT_PREFIX = "agent:"
 
@@ -247,7 +263,7 @@ def set_last_agent(external_userid: str, service_userid: str) -> None:
 
 
 # ---- 用户护肤档案（长期记忆） ----
-_PROFILE_PREFIX = "profile:"
+_PROFILE_PREFIX = keyfmt.PROFILE_PREFIX
 PROFILE_MAX_KEYS = 50  # 档案字段数量上限：超出后丢弃新增 key，防 prompt 成本膨胀
 PROFILE_TTL = 86400 * 90
 PRIVACY_TTL = 86400 * 365
@@ -273,7 +289,7 @@ def _warn_memory_mode() -> None:
 
 
 def _profile_key(open_kfid: str, external_userid: str) -> str:
-    return f"{_PROFILE_PREFIX}{open_kfid}:{external_userid}"
+    return keyfmt.profile(open_kfid, external_userid)
 
 
 def _merge_profile_fields(current: dict, fields: dict) -> dict:
@@ -331,7 +347,7 @@ def profile_replace_report_keys(open_kfid: str, external_userid: str, delete_key
     current = _storage.profiles.get(key)
     for k in delete_keys:
         current.pop(k, None)
-    current.update(fields)
+    current = _merge_profile_fields(current, fields)
     _storage.profiles.set(key, current, PROFILE_TTL)
 
 
@@ -360,28 +376,28 @@ def kv_delete(key: str) -> None:
 
 
 # ---- 隐私授权状态 ----
-_PRIVACY_PREFIX = "privacy:"
+_PRIVACY_PREFIX = keyfmt.PRIVACY_PREFIX
 PRIVACY_NOTICE_VERSION = os.getenv("PRIVACY_NOTICE_VERSION", "2026-11-19").strip() or "2026-11-19"
 
 
 def _privacy_key(open_kfid: str, external_userid: str) -> str:
-    return f"{_PRIVACY_PREFIX}{PRIVACY_NOTICE_VERSION}:{open_kfid}:{external_userid}"
+    return keyfmt.privacy(open_kfid, external_userid, PRIVACY_NOTICE_VERSION)
 
 
 def _legacy_privacy_key(open_kfid: str, external_userid: str) -> str:
-    return f"{_PRIVACY_PREFIX}{open_kfid}:{external_userid}"
+    return keyfmt.legacy_privacy(open_kfid, external_userid)
 
 
-_DECLINED_PREFIX = "privacy-declined:"
-_REVOKED_PREFIX = "privacy-revoked:"
+_DECLINED_PREFIX = keyfmt.PRIVACY_DECLINED_PREFIX
+_REVOKED_PREFIX = keyfmt.PRIVACY_REVOKED_PREFIX
 
 
 def _declined_key(open_kfid: str, external_userid: str) -> str:
-    return f"{_DECLINED_PREFIX}{open_kfid}:{external_userid}"
+    return keyfmt.privacy_declined(open_kfid, external_userid)
 
 
 def _revoked_key(open_kfid: str, external_userid: str) -> str:
-    return f"{_REVOKED_PREFIX}{open_kfid}:{external_userid}"
+    return keyfmt.privacy_revoked(open_kfid, external_userid)
 
 
 def _privacy_keys_for_user(open_kfid: str, external_userid: str) -> list[str]:
@@ -466,17 +482,20 @@ def privacy_notice_revoke(open_kfid: str, external_userid: str) -> None:
 # 明确不覆盖：kf:msgid:{msgid} 去重键按消息而非按用户存储，无法按用户枚举，1800s 自然过期。
 # Redis 不可用时上述用户数据同样写入进程内存，export/delete 覆盖内存侧数据。
 
-_WELCOME_FALLBACK_PREFIX = "welcome-fallback:"
-_REVIEW_DUE_PREFIX = "review-due:"
+_WELCOME_FALLBACK_PREFIX = keyfmt.WELCOME_FALLBACK_PREFIX
+_REVIEW_DUE_PREFIX = keyfmt.REVIEW_DUE_PREFIX
 
 
 def _user_kv_keys(open_kfid: str, external_userid: str) -> list[str]:
     """该用户键控的 kv key 清单：固定三个 + welcome-fallback / review-due 前缀扫描"""
     fixed = [
-        f"orderflow:{open_kfid}:{external_userid}",
-        f"kf:transferred:{open_kfid}:{external_userid}",
-        f"welcome-sent:{open_kfid}:{external_userid}",
-        f"kf-user:{open_kfid}:{external_userid}",
+        keyfmt.orderflow(open_kfid, external_userid),
+        keyfmt.transferred(open_kfid, external_userid),
+        keyfmt.welcome_sent(open_kfid, external_userid),
+        keyfmt.kf_user(open_kfid, external_userid),
+        keyfmt.pending_enter_session(open_kfid, external_userid),
+        keyfmt.privacy_notice_sent(open_kfid, external_userid),
+        keyfmt.privacy_reminder_sent(open_kfid, external_userid),
         _declined_key(open_kfid, external_userid),
         _revoked_key(open_kfid, external_userid),
     ]
@@ -514,7 +533,12 @@ def _ratelimit_export(external_userid: str) -> list[float] | None:
 
 def export_user_data(open_kfid: str, external_userid: str) -> dict:
     """导出该用户的全部数据（PIPL 查阅权）。各部分无数据时为 null。
-    msgid 去重键按消息存储无法按用户枚举，不包含（1800s 自然过期）。"""
+    msgid 去重键按消息存储无法按用户枚举，不包含（1800s 自然过期）。
+
+    Redis 已配置但当前不可用时 fail-closed：读取内存快照会返回不完整数据，
+    比直接失败更危险（与 delete_user_data 保持一致）。"""
+    if not _get_redis() and _redis_failed:
+        raise RuntimeError("redis_unavailable")
     user_id = f"{open_kfid}:{external_userid}"
     kv: dict[str, str] = {}
     for key in _user_kv_keys(open_kfid, external_userid):
@@ -534,6 +558,25 @@ def export_user_data(open_kfid: str, external_userid: str) -> dict:
     }
 
 
+def _clear_memory_user_data(open_kfid: str, external_userid: str, keys: list[str], privacy_keys: list[str]) -> None:
+    """Redis 模式删除时同步清理内存降级残留，避免降级后旧数据重新可见。"""
+    user_id = f"{open_kfid}:{external_userid}"
+    _inmem_sessions.pop(user_id, None)
+    _inmem_session_ttl.pop(user_id, None)
+    _inmem_profiles.pop(keyfmt.profile(open_kfid, external_userid), None)
+    for privacy_key in privacy_keys:
+        _inmem_privacy.pop(privacy_key, None)
+    _inmem_last_agent.pop(external_userid, None)
+    _inmem_ratelimit.pop(external_userid, None)
+    for key in keys:
+        _inmem_kv.pop(key, None)
+    for key in list(_inmem_kv.keys()):
+        if key.startswith(f"{_WELCOME_FALLBACK_PREFIX}{open_kfid}:{external_userid}:"):
+            _inmem_kv.pop(key, None)
+        elif key.startswith(f"{_REVIEW_DUE_PREFIX}{open_kfid}:{external_userid}:"):
+            _inmem_kv.pop(key, None)
+
+
 def delete_user_data(open_kfid: str, external_userid: str) -> list[str]:
     """删除该用户的全部数据（PIPL 删除权），返回实际删除的 key 清单（类别即 key 前缀）。
     msgid 去重键按消息存储无法按用户枚举，不删除（1800s 自然过期）。"""
@@ -541,10 +584,10 @@ def delete_user_data(open_kfid: str, external_userid: str) -> list[str]:
     privacy_keys = _privacy_keys_for_user(open_kfid, external_userid)
     keys = [
         f"{SESSION_PREFIX}{user_id}",
-        f"{_PROFILE_PREFIX}{open_kfid}:{external_userid}",
+        keyfmt.profile(open_kfid, external_userid),
         *privacy_keys,
-        f"{_AGENT_PREFIX}{external_userid}",
-        f"{RATELIMIT_PREFIX}{external_userid}",
+        keyfmt.last_agent(external_userid),
+        keyfmt.ratelimit(external_userid),
         *_user_kv_keys(open_kfid, external_userid),
     ]
     deleted: list[str] = []
@@ -556,6 +599,7 @@ def delete_user_data(open_kfid: str, external_userid: str) -> list[str]:
             for key in keys:
                 if r.delete(key):
                     deleted.append(key)
+            _clear_memory_user_data(open_kfid, external_userid, keys, privacy_keys)
             return deleted
         except Exception as e:
             _redis_down(e)
@@ -595,3 +639,8 @@ _storage = FallbackStorage(
     memory=_memory,
     on_down=lambda e: _redis_down(e),
 )
+
+
+def cleanup_memory() -> None:
+    """清理内存降级模式下的过期数据（定期维护线程调用）。"""
+    _memory.cleanup()

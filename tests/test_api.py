@@ -115,7 +115,10 @@ class TestHealthEndpoint:
     async def test_health_ok(self, client):
         resp = await client.get("/health")
         assert resp.status_code == 200
-        assert resp.json() == {"status": "ok"}
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert data["storage"] in {"redis", "memory", "degraded"}
+        assert "queue_pending" in data
 
 
 class TestCallbackVerify:

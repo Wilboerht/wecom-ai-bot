@@ -31,7 +31,7 @@ def load_links(path: str = "links.json") -> dict[str, str]:
         fingerprint = (st.st_mtime, st.st_size)
         if fingerprint == _links_fingerprint:
             return _links  # 文件未变，沿用缓存
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         # 合法 JSON 但顶层不是对象（如 []）时按加载失败处理，
         # 否则 _links 被污染后 shorten_text 的 .items() 会反复抛 AttributeError
@@ -96,13 +96,38 @@ def _url_patterns(url: str) -> list[re.Pattern]:
     return [re.compile(re.escape(url))]
 
 
-def shorten_text(text: str, base: str = "") -> str:
-    """把回复里的长链接替换成短链，未匹配的保持原样"""
+_ALLOWED_OUTPUT_HOSTS = {
+    "nihplod.cn",
+    "www.nihplod.cn",
+    "smart.nihplod.cn",
+    "kf.nihplod.cn",
+    # 业务侧官方域名：测肤引导 / 渠道验真
+    "advisor.nihplod.cn",
+    "ba.nihplod.cn",
+    "store.weixin.qq.com",
+    "mp.weixin.qq.com",
+}
+_URL_RE = re.compile(r"https?://[^\s\],，。）)】\]]+")
+
+
+def _strip_unknown_url(match: re.Match) -> str:
+    url = match.group(0)
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    return url if host in _ALLOWED_OUTPUT_HOSTS else ""
+
+
+def shorten_text(text: str, base: str = "", strip_unknown: bool = False) -> str:
+    """把回复里的长链接替换成短链；strip_unknown=True 时移除未知域名链接。"""
     _reload_if_changed()
-    if not _links or not text:
+    if not text:
         return text
     base = base or DEFAULT_BASE
     for code, url in _links.items():
         for pat in _url_patterns(url):
             text = pat.sub(base.format(code), text)
+    if strip_unknown:
+        text = _URL_RE.sub(_strip_unknown_url, text)
     return text

@@ -21,7 +21,7 @@ DEFAULT_LINKS = Path("links.json")
 
 
 def load_links(path: Path) -> dict[str, str]:
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8-sig") as f:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError("links.json 顶层必须是 JSON 对象")

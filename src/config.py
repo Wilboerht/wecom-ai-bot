@@ -50,12 +50,20 @@ class Config:
         self.SESSION_TTL = self._require_int("SESSION_TTL", 1800)
         if self.SESSION_TTL <= 0:
             raise ConfigError(f"SESSION_TTL 必须是正整数（秒），当前: {self.SESSION_TTL}")
+        # KF 消息最大可处理年龄（秒）：积压/重放超过该值的文本消息不回复
+        self.MESSAGE_MAX_AGE_SECONDS = max(
+            1, self._optional_int("MESSAGE_MAX_AGE_SECONDS", 900)
+        )
 
         # 非微信客服（公众号/企微应用普通消息）的 AI 自动回复开关。
         # 这两条路径没有隐私声明、限流和被动回复长度保护，默认关闭。
         self.NON_KF_AUTO_REPLY_ENABLED = os.getenv("NON_KF_AUTO_REPLY_ENABLED", "0") == "1"
         self.LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
         self.REDIS_URL = os.getenv("REDIS_URL", "")
+        # 同批 KF 消息按用户分组并发处理；同一用户始终串行以保持对话顺序
+        self.KF_USER_CONCURRENCY = min(
+            16, max(1, self._optional_int("KF_USER_CONCURRENCY", 4))
+        )
         # 业务指标定期日志间隔（秒），0 关闭；非法值回退默认不阻断
         self.METRICS_LOG_INTERVAL = self._optional_int("METRICS_LOG_INTERVAL", 300)
         self.SERVICE_START_HOUR = self._require_int("SERVICE_START_HOUR", 10)
@@ -64,6 +72,7 @@ class Config:
 
         # 测肤报告联动（enter_session → scene_param → 拉取报告写档案）
         self.INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY", "")
+        self.PII_INTERNAL_API_KEY = os.getenv("PII_INTERNAL_API_KEY", "")
         # 主站内部接口（KF 外部身份映射 + 同意事件持久化）
         self.KF_MAIN_API_BASE = os.getenv(
             "KF_MAIN_API_BASE", "http://127.0.0.1:3000"
@@ -144,7 +153,34 @@ class Config:
             raise ConfigError(f"客服账号配置文件 {path} 不是合法 JSON: {e}") from None
         if not isinstance(accounts, dict):
             raise ConfigError(f"客服账号配置文件 {path} 顶层必须是 JSON 对象")
-        self._accounts = accounts
+
+        # 模板继承：账号可通过 template 引用 _templates 中的公共配置，
+        # 账号自身字段覆盖模板，避免同一角色多个 open_kfid 反复复制配置。
+        templates = accounts.pop("_templates", {})
+        if not isinstance(templates, dict):
+            raise ConfigError(f"客服账号配置文件 {path} 的 _templates 必须是 JSON 对象")
+        resolved = {}
+        for open_kfid, account in accounts.items():
+            if not isinstance(account, dict):
+                resolved[open_kfid] = account
+                continue
+            template_name = account.get("template")
+            if not template_name:
+                resolved[open_kfid] = account
+                continue
+            if not isinstance(template_name, str):
+                raise ConfigError(
+                    f"客服账号配置文件 {path} 中账号 {open_kfid} 的 template 必须是字符串"
+                )
+            template = templates.get(template_name)
+            if not isinstance(template, dict):
+                raise ConfigError(
+                    f"客服账号配置文件 {path} 中账号 {open_kfid} 引用了不存在的模板: "
+                    f"{template_name}"
+                )
+            merged = {**template, **{k: v for k, v in account.items() if k != "template"}}
+            resolved[open_kfid] = merged
+        self._accounts = resolved
         self._validate_accounts(path)
 
     def _validate_accounts(self, path: str) -> None:

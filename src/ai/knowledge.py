@@ -114,7 +114,7 @@ def load_knowledge(filepath: str = "knowledge.txt") -> str:
         return cached[1]
 
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, "r", encoding="utf-8-sig") as f:
             items = _parse_knowledge_items(f)
     except OSError as e:
         # 文件被占用/权限异常：有旧缓存沿用旧缓存，无缓存返回空知识库
@@ -181,7 +181,7 @@ def load_knowledge_parts(filepath: str = "knowledge.txt") -> tuple[str, dict[str
         return cached[1], cached[2]
 
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, "r", encoding="utf-8-sig") as f:
             items = _parse_knowledge_items(f)
     except OSError as e:
         cached = _knowledge_parts_cache.get(filepath)

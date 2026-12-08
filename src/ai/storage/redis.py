@@ -4,6 +4,8 @@ import logging
 import time
 from uuid import uuid4
 
+from ... import keys as keyfmt
+
 logger = logging.getLogger("src.ai.store.redis")
 
 
@@ -27,7 +29,7 @@ class _RedisSessions:
         return
 
     def get(self, user_id: str) -> list[dict]:
-        items = self._r.lrange(f"sess:{user_id}", 0, -1)
+        items = self._r.lrange(f"{keyfmt.SESSION_PREFIX}{user_id}", 0, -1)
         history: list[dict] = []
         for item in items:
             try:
@@ -40,7 +42,7 @@ class _RedisSessions:
         return history
 
     def add(self, user_id: str, role: str, content: str, max_msgs: int, ttl: int) -> None:
-        key = f"sess:{user_id}"
+        key = f"{keyfmt.SESSION_PREFIX}{user_id}"
         self._r.rpush(key, json.dumps({"role": role, "content": content}, ensure_ascii=False))
         self._r.ltrim(key, -max_msgs, -1)
         self._r.expire(key, ttl)
@@ -106,10 +108,10 @@ class _RedisAgents:
         self._r = client
 
     def get(self, external_userid: str) -> str:
-        return self._r.get(f"agent:{external_userid}") or ""
+        return self._r.get(keyfmt.last_agent(external_userid)) or ""
 
     def set(self, external_userid: str, agent: str, ttl: int) -> None:
-        self._r.set(f"agent:{external_userid}", agent, ex=ttl)
+        self._r.set(keyfmt.last_agent(external_userid), agent, ex=ttl)
 
 
 class _RedisDedup:
@@ -117,10 +119,10 @@ class _RedisDedup:
         self._r = client
 
     def claim(self, msgid: str, ttl: int) -> bool:
-        return bool(self._r.set(f"kf:msgid:{msgid}", 1, nx=True, ex=ttl))
+        return bool(self._r.set(keyfmt.msgid(msgid), 1, nx=True, ex=ttl))
 
     def release(self, msgid: str) -> None:
-        self._r.delete(f"kf:msgid:{msgid}")
+        self._r.delete(keyfmt.msgid(msgid))
 
 
 class _RedisRateLimit:
@@ -131,7 +133,7 @@ class _RedisRateLimit:
         now = time.time()
         if send_time and now - send_time > window_secs:
             return False
-        key = f"rl:{user_id}"
+        key = keyfmt.ratelimit(user_id)
         cutoff = now - window_secs
         self._r.zremrangebyscore(key, "-inf", cutoff)
         count = self._r.zcard(key)

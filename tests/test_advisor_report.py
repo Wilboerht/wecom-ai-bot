@@ -204,6 +204,22 @@ class TestBuildWelcomeText:
         today = datetime.now(ZoneInfo("Asia/Shanghai"))
         assert f"{today.year}年{today.month:02d}月{today.day:02d}日" in text
 
+    def test_welcome_text_sanitized_and_bounded(self):
+        report = {
+            "found": True,
+            "nickname": "美白" * 20,
+            "questionnaire": {
+                "skincareFrequency": "绝对" * 300,
+                "primaryConcerns": ["抗老" * 100],
+            },
+        }
+        text = advisor_report.build_welcome_text(report)
+        # 广告法禁语在欢迎语路径也要被替换
+        assert "美白" not in text
+        assert "抗老" not in text
+        # 单条欢迎语不超过企微文本上限
+        assert len(text.encode("utf-8")) <= 2000
+
 
 class TestHandleEnterSession:
     def test_saves_profile_and_skips_welcome(self, monkeypatch):
@@ -634,8 +650,10 @@ class TestKfLinkEndpoint:
 
         resp = await client.get(
             "/api/kf-link",
-            params={"session_id": "bad!"},
-            headers={"x-internal-key": "secret-key-123"},
+            headers={
+                "x-internal-key": "secret-key-123",
+                "x-session-id": "bad!",
+            },
         )
         assert resp.status_code == 400
 
@@ -651,8 +669,10 @@ class TestKfLinkEndpoint:
 
         resp = await client.get(
             "/api/kf-link",
-            params={"session_id": "sess-1234567890"},
-            headers={"x-internal-key": "secret-key-123"},
+            headers={
+                "x-internal-key": "secret-key-123",
+                "x-session-id": "sess-1234567890",
+            },
         )
         assert resp.status_code == 200
         data = resp.json()

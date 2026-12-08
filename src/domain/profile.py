@@ -17,7 +17,6 @@ from ..log_utils import mask_id
 
 logger = logging.getLogger(__name__)
 
-PROFILE_SCHEMA_VERSION = 1
 PROFILE_VALUE_MAX_LEN = 100
 
 # 档案字段 key 白名单：中英文、数字、下划线及全/半角括号（兼容报告字段「医美经历(近3月)」），
@@ -105,6 +104,9 @@ def apply_stage_dates(open_kfid: str, external_userid: str, fields: dict) -> Non
         return
     new_no = _parse_stage_number(stage)
     if new_no is None:
+        if "/3" in str(stage):
+            for key in (*_STAGE_KEYS, "复测时间"):
+                fields.pop(key, None)
         logger.warning(
             "阶段名缺少 阶段N/3 编号，日期按模型原值处理: user=%s stage_len=%d",
             mask_id(external_userid), len(str(stage)),
@@ -144,6 +146,11 @@ def apply_stage_dates(open_kfid: str, external_userid: str, fields: dict) -> Non
         fields["阶段开始"] = today.isoformat()
 
 
+def _clean_profile_value(value) -> str:
+    cleaned = str(value).replace("【用户档案开始】", "").replace("【用户档案结束】", "")
+    return " ".join(cleaned.split())[:PROFILE_VALUE_MAX_LEN]
+
+
 def build_profile_block(profile: dict | None, user_id: str = "") -> str:
     """组装档案注入文本：基础字段 + 阶段状态块 + 复评日确定性指令。"""
     if not profile:
@@ -156,7 +163,7 @@ def build_profile_block(profile: dict | None, user_id: str = "") -> str:
             continue
         if key in _STAGE_KEYS:
             continue
-        value = " ".join(str(value).split())[:PROFILE_VALUE_MAX_LEN]
+        value = _clean_profile_value(value)
         if value:
             parts.append(f"{key}: {value}")
 
@@ -170,7 +177,7 @@ def build_profile_block(profile: dict | None, user_id: str = "") -> str:
     stage_parts = []
     for key in _STAGE_KEYS:
         value = profile.get(key)
-        value = " ".join(str(value).split())[:PROFILE_VALUE_MAX_LEN] if value is not None else ""
+        value = _clean_profile_value(value) if value is not None else ""
         if value:
             stage_parts.append(f"{key}={value}")
     if stage_parts:

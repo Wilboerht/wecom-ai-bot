@@ -43,7 +43,7 @@ def load_prompt_file(filepath: str) -> str:
     if cached and cached[0] == mtime:
         return cached[1]
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, "r", encoding="utf-8-sig") as f:
             text = f.read().strip()
     except OSError as e:
         if cached:

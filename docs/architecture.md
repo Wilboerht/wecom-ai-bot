@@ -6,6 +6,7 @@
 FastAPI (src/main.py)
   ├─ 回调/内部 API/短链/健康检查/中间件/lifespan
   ├─ KF 可靠队列 (src/queue_service.py)
+  ├─ 用户键注册表 (src/keys.py)
   └─ 消息编排 (src/core.py)
        ├─ KF 拉取、去重、限流、转人工、订单流程
        ├─ 领域规则 (src/domain/)
@@ -43,8 +44,17 @@ FastAPI (src/main.py)
 **PM2 instances=1 + `/var/www/wecom-ai-bot`**。以下仍是进程内状态，扩容前需要外置：
 
 - 用户级串行锁、短链缓存、metrics；
-- 队列 consumer（多 worker 需要分布式 consumer/可见性超时）；
+- 队列 consumer（已支持租约回收，但多 worker 仍需分布式协调）；
+- 同意事件 outbox worker（单进程后台线程）；
 - 内存降级模式下的会话/档案/隐私授权/接待人绑定（重启丢失）。
+
+### 可靠性补充
+
+- KF 单批消息按用户分组并发（`KF_USER_CONCURRENCY`，默认 4），同一用户严格串行。
+- 同意事件先写 Redis outbox（list + processing），后台 worker 发送；未配置主站密钥时不写 outbox。
+- Redis 运行期连接类故障降级内存并暴露 `degraded` 状态；PII 导出/删除在 Redis 故障时 fail-closed 503。
+- `/health` 返回 storage/queue 状态，`/metrics` 增加 queue depth/dead 和 storage 状态。
+- 用户级 key 统一由 `src/keys.py` 生成，PII 导出/删除共用同一注册表。
 
 ## 后续建议
 
